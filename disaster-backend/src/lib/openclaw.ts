@@ -1,12 +1,14 @@
 import { OPENCLAW_BROADCAST_GROUPS } from "../config";
 import { redis } from "./redis";
 
-const OUTBOUND_STREAM = "openclaw:outbound";
+export const OPENCLAW_OUTBOUND_STREAM = "openclaw:outbound:v2";
 
-export async function sendOpenClawAlert(text: string): Promise<void> {
-	await redis.xAdd(OUTBOUND_STREAM, "*", {
+export async function sendOpenClawAlert(text: string, excludeChatId?: string): Promise<void> {
+	const targets = OPENCLAW_BROADCAST_GROUPS.filter((chatId) => chatId !== excludeChatId);
+	if (!targets.length) return;
+	await redis.xAdd(OPENCLAW_OUTBOUND_STREAM, "*", {
 		text,
-		target: OPENCLAW_BROADCAST_GROUPS.join(","),
+		target: targets.join(","),
 		timestamp: String(Date.now()),
 		type: "broadcast",
 	});
@@ -14,7 +16,7 @@ export async function sendOpenClawAlert(text: string): Promise<void> {
 }
 
 export async function sendOpenClawReply(toChatId: string, text: string): Promise<void> {
-	await redis.xAdd(OUTBOUND_STREAM, "*", {
+	await redis.xAdd(OPENCLAW_OUTBOUND_STREAM, "*", {
 		text,
 		target: toChatId,
 		timestamp: String(Date.now()),

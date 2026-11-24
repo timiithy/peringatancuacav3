@@ -115,8 +115,6 @@ services:
     environment:
       GATEWAY_WS_URL: ws://openclaw-openclaw-gateway-1:18789
       GATEWAY_TOKEN: ${OPENCLAW_GATEWAY_TOKEN:-}
-      BACKEND_WEBHOOK_URL: http://peringatan-backend:3000/api/openclaw/webhook
-      OPENCLAW_WEBHOOK_TOKEN: ${OPENCLAW_WEBHOOK_TOKEN:-}
     depends_on:
       - backend
     networks:

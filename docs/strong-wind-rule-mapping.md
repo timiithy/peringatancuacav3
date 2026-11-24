@@ -87,9 +87,11 @@ High/low trust does not by itself specify high/low disaster severity.
   take precedence over prose. An unknown explicit code produces the existing
   missing-sign response. Provisional acknowledgements are private/chat replies,
   never warning broadcasts. Mixed acknowledgements explain provisional signs.
-- Existing generic WhatsApp aliases remain heuristic; explicit codes provide
-  precise Table B attribution. This work does not establish prediction accuracy
-  for any provisional sign.
+- WhatsApp text matches supported observation descriptions and spelling variants.
+  The bot requests the distinguishing detail for unclear reports such as dark
+  clouds alone, rain without a wind direction, and strong wind without a change
+  in direction. Explicit codes still take precedence. Provisional signs remain
+  observation-only.
 - BMKG fusion for ranked reports is unchanged. Unranked-only submissions do not
   start new inference or BMKG requests. Independently configured weather lookup
   paths remain available.

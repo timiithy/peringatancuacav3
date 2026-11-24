@@ -1,0 +1,7 @@
+{
+  "id": "coastal-report-dispatch",
+  "name": "Coastal report dispatch",
+  "description": "Routes WhatsApp coastal reports to the reporting backend before model dispatch.",
+  "activation": { "onStartup": true, "onCapabilities": ["hook"] },
+  "configSchema": { "type": "object", "additionalProperties": false, "properties": {} }
+}

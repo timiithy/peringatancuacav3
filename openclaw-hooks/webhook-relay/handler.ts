@@ -25,7 +25,7 @@ async function handler(event) {
   }
 
   const payload = {
-    messageId: ctx.messageId || event.id || `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    messageId: ctx.messageId || event.id,
     sessionKey: event.sessionKey || SESSION_KEY,
     direction: "incoming",
     from: from || chatId,
@@ -33,7 +33,7 @@ async function handler(event) {
     senderId,
     chatId,
     text: content,
-    timestamp: ctx.timestamp ?? event.timestamp ?? new Date().toISOString(),
+    timestamp: ctx.timestamp ?? event.timestamp,
     channel: channelId.includes("whatsapp") ? "whatsapp" : channelId || "whatsapp",
   };
 
