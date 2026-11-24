@@ -4,7 +4,7 @@ import { Hono } from "hono";
 const mockProcessReport = mock<(beach: string, codes: string[], windowMs: number, threshold: number, observedAt: number, reportId: string) => Promise<{ triggeredCodes: string[]; codeCounts: Record<string, number> }>>();
 const mockGetActiveWarning = mock<(beach: string) => Promise<unknown>>();
 const mockSetActiveWarning = mock<() => Promise<void>>();
-const mockGetReportTimeRange = mock<() => Promise<{ firstReportAt: number; lastReportAt: number }>>();
+const mockGetReportEvidence = mock<() => Promise<{ reportCount: number; reporterCount: number; firstReportAt: number; lastReportAt: number }>>();
 const mockPersistReport = mock<(input: Record<string, unknown>) => Promise<{ id: string; rawBody?: Record<string, unknown> }>>();
 const mockPersistShapPrediction = mock<() => Promise<unknown>>();
 const mockPersistAcknowledgement = mock<(report: { id: string }, response: Record<string, unknown>) => Promise<void>>();
@@ -26,6 +26,7 @@ mock.module("../lib/redis", () => ({
 		get: mockGet,
 		set: mockSet,
 		del: mockDel,
+		eval: async () => 1,
 	},
 }));
 
@@ -33,7 +34,7 @@ mock.module("../lib/crowdsource", () => ({
 	processReport: mockProcessReport,
 	getActiveWarning: mockGetActiveWarning,
 	setActiveWarning: mockSetActiveWarning,
-	getReportTimeRange: mockGetReportTimeRange,
+	getReportEvidence: mockGetReportEvidence,
 	resetQueues: mockResetQueues,
 }));
 
@@ -141,7 +142,7 @@ describe("POST /api/report", () => {
 		mockProcessReport.mockClear();
 		mockGetActiveWarning.mockClear();
 		mockSetActiveWarning.mockClear();
-		mockGetReportTimeRange.mockClear();
+		mockGetReportEvidence.mockClear();
 		mockPersistReport.mockClear();
 		mockPersistReport.mockResolvedValue({ id: "report-1", rawBody: {} });
 		mockPersistAcknowledgement.mockReset().mockResolvedValue(undefined);
@@ -247,6 +248,7 @@ describe("POST /api/report", () => {
 				const receipt = await testReceipt(await submitSigns(method, ["WN-1", "WN-4", "WN-16"]));
 				expect(receipt.alertEvent.decision.is_multisign).toBe(false);
 				expect(receipt.alertEvent.reporterCount).toBe(5);
+				expect(mockGetReportEvidence.mock.calls[0]).toEqual(["pantai_lampuuk", ["Wn-1"], 1800000]);
 				expect(receipt.alertEvent.ml.triggered_lik_codes).toEqual(["Wn-1"]);
 			} finally { restore(); }
 		});
@@ -492,7 +494,7 @@ describe("POST /api/report", () => {
 	function primeTriggered(finalLevel: string) {
 		mockProcessReport.mockResolvedValue({ triggeredCodes: ["Wn-1"], codeCounts: { "Wn-1": 5 } });
 		mockGetActiveWarning.mockResolvedValue(null);
-		mockGetReportTimeRange.mockResolvedValue({ firstReportAt: 1000, lastReportAt: 2000 });
+		mockGetReportEvidence.mockResolvedValue({ reportCount: 5, reporterCount: 5, firstReportAt: 1000, lastReportAt: 2000 });
 		mockPersistReport.mockResolvedValue({ id: "report-1" });
 		mockPersistShapPrediction.mockResolvedValue({ id: 1 });
 		mockReassure.mockResolvedValue({ finalLevel, agreed: true });
@@ -589,6 +591,7 @@ describe("POST /api/report", () => {
 		});
 		restore();
 		expect(mockSendOpenClawAlert).not.toHaveBeenCalled();
+		expect(mockSetActiveWarning).not.toHaveBeenCalled();
 	});
 
 	test("broadcasts WhatsApp when fusion result is dangerous", async () => {
@@ -721,7 +724,7 @@ describe("POST /api/report", () => {
 	test("returns alert when threshold is hit", async () => {
 		mockProcessReport.mockResolvedValue({ triggeredCodes: ["Wn-1"], codeCounts: { "Wn-1": 5 } });
 		mockGetActiveWarning.mockResolvedValue(null);
-		mockGetReportTimeRange.mockResolvedValue({ firstReportAt: 1000, lastReportAt: 2000 });
+		mockGetReportEvidence.mockResolvedValue({ reportCount: 5, reporterCount: 5, firstReportAt: 1000, lastReportAt: 2000 });
 		mockPersistReport.mockResolvedValue({ id: "report-1" });
 		mockPersistShapPrediction.mockResolvedValue({ id: 1 });
 		mockReassure.mockResolvedValue({ finalLevel: "HIGH", agreed: true });
@@ -765,7 +768,7 @@ describe("POST /api/report", () => {
 	test("publishes triggered SIAGA alerts to MQTT IoT channel", async () => {
 		mockProcessReport.mockResolvedValue({ triggeredCodes: ["Wn-1"], codeCounts: { "Wn-1": 5 } });
 		mockGetActiveWarning.mockResolvedValue(null);
-		mockGetReportTimeRange.mockResolvedValue({ firstReportAt: 1000, lastReportAt: 2000 });
+		mockGetReportEvidence.mockResolvedValue({ reportCount: 5, reporterCount: 5, firstReportAt: 1000, lastReportAt: 2000 });
 		mockPersistReport.mockResolvedValue({ id: "report-1" });
 		mockPersistShapPrediction.mockResolvedValue({ id: 1 });
 		mockReassure.mockResolvedValue({ finalLevel: "SIAGA", agreed: true });

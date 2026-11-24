@@ -1,16 +1,17 @@
 import { Hono } from "hono";
 import { redis } from "../lib/redis";
-import { sendOpenClawReply } from "../lib/openclaw";
+import { OPENCLAW_OUTBOUND_STREAM, sendOpenClawReply } from "../lib/openclaw";
 import { parseMessageTimestamp } from "../lib/observation-time";
 import { OPENCLAW_WEBHOOK_TOKEN } from "../config";
 import { gatewayAuth } from "../middleware/gatewayAuth";
 import { normalizeWhatsAppSender } from "../lib/reporter";
+import { isReportMessage } from "../lib/whatsapp-report-text";
+import { beachName, formatActiveWarning, formatObservationList, listActiveWhatsAppWarnings, noActiveWarning, type WarningResult } from "../lib/whatsapp-status";
 import {
 	parseLaporCommand,
 	parsePeringatanCommand,
 	getMissingLocationMessage,
 	getMissingSignsMessage,
-	formatAlertsResponse,
 } from "../lib/whatsapp-commands";
 
 const route = new Hono();
@@ -26,16 +27,57 @@ type OpenClawWebhookEvent = {
 	ack?: number;
 	timestamp?: number | string;
 	observedAt?: number | string;
+	replyMode?: "inline";
 };
 
 const EXPERIMENT_ID_REGEX = /\[([A-Z0-9-]+)\]/;
+const REPORT_FAILURE = "Laporan belum dapat dikonfirmasi karena pemrosesan gagal. Silakan coba kirim lagi.";
+const STATUS_FAILURE = "Info peringatan belum dapat diambil. Silakan coba lagi.";
+const COMMAND_CLAIM_SECONDS = 120;
+const COMMAND_RECEIPT_SECONDS = 7 * 24 * 60 * 60;
+
+type SubmissionReceipt = {
+	ok?: boolean;
+	reportId?: string;
+	status?: string;
+	shouldDistribute?: boolean;
+	alertEvent?: WarningResult;
+	signAssessment?: { unrankedCodes?: string[] };
+};
+
+function quoteReply(text: string, reply: string): string {
+	return `${text.trim().slice(0, 1500).split(/\r?\n/).map((line) => `> ${line}`).join("\n")}\n\n${reply}`;
+}
+
+async function finishCommand(key: string, token: string, target: string, reply: string, inline: boolean): Promise<boolean> {
+	// Check lock ownership and enqueue the legacy reply in the same Redis operation.
+	const completed = await redis.eval(`
+		if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+		if ARGV[3] == 'queue' then
+			redis.call('XADD', KEYS[2], '*', 'text', ARGV[4], 'target', ARGV[5], 'timestamp', ARGV[6], 'type', 'reply')
+		end
+		redis.call('SET', KEYS[1], 'done', 'EX', ARGV[2])
+		return 1`, {
+		keys: [key, OPENCLAW_OUTBOUND_STREAM],
+		arguments: [token, String(COMMAND_RECEIPT_SECONDS), inline ? "inline" : "queue", reply, target, String(Date.now())],
+	});
+	return completed === 1;
+}
+
+function stableMessageId(event: OpenClawWebhookEvent, target: string, text: string): string | undefined {
+	if (typeof event.messageId === "string" && event.messageId.trim() && event.messageId.length <= 256) return event.messageId;
+	const timestamp = parseMessageTimestamp(event.timestamp);
+	const sender = normalizeWhatsAppSender(event.senderId === undefined ? event.from : event.senderId);
+	if (!timestamp || !sender) return undefined;
+	return `fallback:${new Bun.CryptoHasher("sha256").update(JSON.stringify([target, sender, timestamp, text])).digest("hex")}`;
+}
 
 async function handleLapor(text: string, chatId: string, event: OpenClawWebhookEvent): Promise<string> {
 	const result = parseLaporCommand(text);
 
 	if (!result.ok) {
-		if (result.missing === "location") return getMissingLocationMessage();
-		return getMissingSignsMessage();
+		const question = result.missing === "location" ? getMissingLocationMessage() : result.clarification ?? getMissingSignsMessage();
+		return `${question} Kirim ulang laporan dengan detailnya.`;
 	}
 
 	const params = new URLSearchParams({
@@ -60,69 +102,46 @@ async function handleLapor(text: string, chatId: string, event: OpenClawWebhookE
 			{ headers: {
 				authorization: `Bearer ${OPENCLAW_WEBHOOK_TOKEN}`,
 				...(sender && { "x-whatsapp-sender": sender }),
-			} },
+				"x-whatsapp-reply-chat": chatId,
+			}, signal: AbortSignal.timeout(40_000) },
 		);
-		const data = (await res.json()) as any;
+		if (!res.ok) return REPORT_FAILURE;
+		const data = await res.json() as SubmissionReceipt | null;
+		if (data?.ok !== true || typeof data.reportId !== "string" || !data.reportId.trim()) return REPORT_FAILURE;
 
-		if (!res.ok || !data.ok) {
-			return `Gagal mengirim laporan: ${data.error || res.statusText}. Coba lagi ya, Bang.`;
-		}
-		if (data.status === "archived" || data.status === "time_uncertain") {
-			return `${data.message}${data.status === "time_uncertain" ? " Sertakan waktu pengamatan dengan zona waktu (waktu=YYYY-MM-DDTHH:mm:ss+07:00). Untuk tanda yang terlihat saat menulis pesan, gunakan waktu=sekarang; pilihan ini memerlukan waktu asli pesan dari WhatsApp." : ""} Jika kondisi masih terjadi, amati kembali dan kirim laporan baru.`;
-		}
-
-		if (data.status === "pending_validation") {
-			return data.message;
+		const details = `Pantai — ${beachName(result.beachLocation)}\nTanda tercatat — ${formatObservationList(result.likCodes)}`;
+		if (data.status === "archived") return `Laporan diterima sebagai riwayat. Pengamatan sudah terlalu lama untuk peringatan saat ini.\n${details}`;
+		if (data.status === "time_uncertain") {
+			return `Laporan diterima sebagai riwayat.\n${details}\nKapan tanda ini terlihat? Kirim ulang dengan waktu=sekarang jika sedang diamati, atau sertakan waktu pengamatan dengan zona waktu, misalnya waktu=2026-11-24T08:00:00+07:00.`;
 		}
 
-		if (data.status === "triggered") {
-			const alertEvent = data.alertEvent;
-			const riskLabel =
-				["unsafe-high", "siaga", "ekstrem"].includes(alertEvent.riskLevel)
-					? "🔴 BAHAYA"
-					: ["unsafe", "waspada"].includes(alertEvent.riskLevel)
-						? "🟡 WASPADA"
-						: "✅ Aman";
-
-			return [
-				"✅ Laporan diterima, Bang!",
-				`⚠️ THRESHOLD TERLAMPAUI — ${riskLabel}`,
-				`Pantai: ${result.beachLocation}`,
-				`Jumlah pelapor: ${alertEvent.reporterCount}`,
-				data.shouldDistribute ? "Peringatan sedang dikirim ke semua nelayan." : "Laporan telah dievaluasi; tidak ada peringatan baru yang dikirim.",
-				...(data.message ? [data.message] : []),
-			].join("\n");
-		}
-
-		return [
-			"✅ Laporan diterima, Bang!",
-			`Tanda: ${result.likCodes.join(", ")}`,
-			`Pantai: ${result.beachLocation}`,
-			"Menunggu laporan lain untuk mencapai threshold.",
-			...(data.message ? [data.message] : []),
-		].join("\n");
+		const provisional = data.signAssessment?.unrankedCodes ?? [];
+		const lines = ["Laporan tercatat.", details];
+		if (provisional.length) lines.push(`Pengamatan sementara — ${provisional.join(", ")}. Kode ini belum digunakan untuk peringatan.`);
+		if (data.status === "queued") lines.push("Status laporan — menunggu laporan tambahan untuk evaluasi.");
+		else if (data.status === "pending_validation") lines.push("Status laporan — bukti belum cukup untuk evaluasi peringatan.");
+		else if (data.status === "triggered") {
+			const active = data.shouldDistribute && data.alertEvent ? formatActiveWarning(result.beachLocation, data.alertEvent) : null;
+			if (data.shouldDistribute && !active) return REPORT_FAILURE;
+			lines.push(active ?? "Laporan telah dievaluasi. Hasil laporan ini belum memicu peringatan baru.");
+		} else return REPORT_FAILURE;
+		return lines.join("\n");
 	} catch (err) {
 		console.error("[openclaw-webhook] lapor fetch error:", err);
-		return "Maaf Bang, gagal mengirim laporan. Coba lagi nanti ya.";
+		return REPORT_FAILURE;
 	}
 }
 
-async function handlePeringatan(text: string, chatId: string): Promise<string> {
+async function handlePeringatan(text: string): Promise<string> {
 	const beachFilter = parsePeringatanCommand(text);
+	if (!beachFilter && text.replace(/^!peringatan\b/i, "").trim()) return getMissingLocationMessage();
 
 	try {
-		const params = beachFilter ? `?beach_location=${beachFilter}` : "";
-		const res = await fetch(`http://localhost:3000/api/alerts${params}`);
-		const data = (await res.json()) as any;
-
-		if (!res.ok || !data.ok) {
-			return `Gagal mengambil peringatan: ${data.error || res.statusText}. Coba lagi ya, Bang.`;
-		}
-
-		return formatAlertsResponse(data.data || [], beachFilter);
+		const replies = await listActiveWhatsAppWarnings(beachFilter);
+		return replies.join("\n\n") || noActiveWarning(beachFilter);
 	} catch (err) {
 		console.error("[openclaw-webhook] peringatan fetch error:", err);
-		return "Maaf Bang, gagal mengambil info peringatan. Coba lagi nanti ya.";
+		return STATUS_FAILURE;
 	}
 }
 
@@ -159,37 +178,61 @@ route.post("/openclaw/webhook", gatewayAuth, async (c) => {
 				return c.json({ success: false, error: "Missing from or text" }, 400);
 			}
 
-			await redis.xAdd("whatsapp:incoming", "*", {
+			const cleanText = text.replace(/@\d+\s*/, "").trim();
+			const command = isReportMessage(cleanText) ? "lapor" : /^!peringatan\b/i.test(cleanText) ? "peringatan" : null;
+			const replyTarget = body.chatId || to || from;
+			const inline = body.replyMode === "inline";
+			const originalId = stableMessageId(body, replyTarget, text);
+			const key = command && originalId ? `whatsapp:commands:${originalId}` : null;
+			const token = crypto.randomUUID();
+			const handled = { success: true, handled: true, command };
+			const failure = command === "lapor" ? REPORT_FAILURE : STATUS_FAILURE;
+			if (key) {
+				try {
+					if (await redis.set(key, token, { NX: true, EX: COMMAND_CLAIM_SECONDS }) !== "OK") {
+						return c.json({ ...handled, duplicate: true });
+					}
+				} catch (error) {
+					if (inline) return c.json({ ...handled, reply: quoteReply(text, failure) });
+					throw error;
+				}
+			}
+
+			const logIncoming = () => redis.xAdd("whatsapp:incoming", "*", {
 				timestamp: String(timestamp),
 				from,
 				text,
-				...(messageId && { messageId }),
+				...(originalId && { messageId: originalId }),
 				...(body.timestamp !== undefined && { createdAtClient: String(body.timestamp) }),
 				...(body.observedAt !== undefined && { observedAt: String(body.observedAt) }),
 				...(experimentId && { experimentId }),
 			});
+			if (!command) {
+				await logIncoming();
+				return c.json({ success: true, handled: false });
+			}
 
-			console.log("[openclaw-webhook] Logged to whatsapp:incoming stream");
+			let reply: string;
+			try {
+				await logIncoming();
+				reply = command === "lapor"
+					? await handleLapor(cleanText, replyTarget, { ...body, messageId: originalId })
+					: await handlePeringatan(cleanText);
+			} catch (error) {
+				console.error("[openclaw-webhook] command failed:", error);
+				reply = failure;
+			}
 
-			const cleanText = text.replace(/@\d+\s*/, "").trim();
-			const lowerText = cleanText.toLowerCase();
-			const isCommand = lowerText.startsWith("!lapor") || lowerText.startsWith("!peringatan");
-			const replyTarget = body.chatId || to || from;
-
-			if (isCommand) {
-				console.log(`[openclaw-webhook] Intercepted command: ${lowerText.substring(0, 50)}`);
-
-				let reply: string;
-				if (lowerText.startsWith("!lapor")) {
-					reply = await handleLapor(cleanText, replyTarget, body);
-				} else {
-					reply = await handlePeringatan(cleanText, replyTarget);
+			const quoted = quoteReply(text, reply);
+			try {
+				if (key && !await finishCommand(key, token, replyTarget, quoted, inline)) {
+					return c.json({ ...handled, duplicate: true });
 				}
-
-				await sendOpenClawReply(replyTarget, reply);
-				console.log("[openclaw-webhook] Command handled, reply sent to:", replyTarget);
-
-				return c.json({ success: true, handled: true, command: lowerText.startsWith("!lapor") ? "lapor" : "peringatan" });
+				if (!key && !inline) await sendOpenClawReply(replyTarget, quoted);
+				return c.json({ ...handled, ...(inline && { reply: quoted }) });
+			} catch (error) {
+				if (inline) return c.json({ ...handled, reply: quoteReply(text, failure) });
+				throw error;
 			}
 		} else if (direction === "outgoing") {
 			if (!to || !text) {

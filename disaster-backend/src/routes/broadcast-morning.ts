@@ -1,8 +1,6 @@
 import { Hono } from "hono";
-import { redis } from "../lib/redis";
-import { ALERTS_STREAM } from "../config";
 import { sendOpenClawAlert } from "../lib/openclaw";
-import { BEACH_DISPLAY_NAMES } from "./report";
+import { listActiveWhatsAppWarnings, noActiveWarning } from "../lib/whatsapp-status";
 
 const route = new Hono();
 
@@ -34,110 +32,6 @@ const MOON_PHASE: Record<string, string> = {
 	"Last Quarter": "Bulan Separuh Akhir",
 	"Waning Crescent": "Bulan Sabit Menurun",
 };
-
-type AlertData = {
-	alertId: string;
-	beachLocation: string;
-	riskLevel: string;
-	reporterCount: number;
-	firstReportAt: number;
-	lastReportAt: number;
-	serverTimestamp: number;
-	actionRecommendation: string;
-	signDescription: string;
-	triggeredCodes: string[];
-	communityCharacteristics: string;
-};
-
-function riskLabel(riskLevel: string): string {
-	const lower = riskLevel.toLowerCase();
-	if (lower.includes("unsafe-high")) return "BAHAYA";
-	if (lower.includes("unsafe")) return "WASPADA";
-	return "Aman";
-}
-
-function riskEmoji(riskLevel: string): string {
-	const lower = riskLevel.toLowerCase();
-	if (lower.includes("unsafe-high")) return "\u{1F534}";
-	if (lower.includes("unsafe")) return "\u{1F7E1}";
-	return "\u2705";
-}
-
-function formatAlert(alert: AlertData): string {
-	const beachName = BEACH_DISPLAY_NAMES[alert.beachLocation] ?? alert.beachLocation;
-	const emoji = riskEmoji(alert.riskLevel);
-	const label = riskLabel(alert.riskLevel);
-
-	const dateStr = new Date(alert.serverTimestamp).toLocaleDateString("id-ID", {
-		day: "numeric",
-		month: "long",
-		year: "numeric",
-	});
-
-	const startTime = new Date(alert.firstReportAt).toLocaleTimeString("id-ID", {
-		hour: "2-digit",
-		minute: "2-digit",
-	});
-	const endTime = new Date(alert.lastReportAt).toLocaleTimeString("id-ID", {
-		hour: "2-digit",
-		minute: "2-digit",
-	});
-
-	const signLines = alert.signDescription
-		.split(" | ")
-		.filter((s) => s.trim().length > 0)
-		.map((s) => `- ${s.trim()}`);
-
-	return [
-		`${emoji} PERINGATAN \u2014 ${label} di ${beachName}`,
-		dateStr,
-		"",
-		`\u{1F465} Dilaporkan oleh ${alert.reporterCount} nelayan`,
-		`\u{1F550} Mulai: ${startTime} WIB | Berakhir: ${endTime} WIB`,
-		"",
-		"Tanda Alam Terdeteksi:",
-		...signLines,
-		"",
-		"Rekomendasi Aksi:",
-		alert.actionRecommendation,
-	].join("\n");
-}
-
-async function fetchAlerts(): Promise<AlertData[]> {
-	try {
-		const events = await redis.xRange(ALERTS_STREAM, "-", "+", { COUNT: 20 });
-		if (!events || events.length === 0) return [];
-
-		const alerts = events.map((event) => {
-			const fields = (event as unknown as { id: string; message: Record<string, string> }).message;
-			const parsed = JSON.parse(fields.json ?? "{}") as Record<string, unknown>;
-			const ml = parsed.ml as Record<string, unknown> | undefined;
-			const decision = parsed.decision as Record<string, unknown> | undefined;
-			const input = parsed.input as Record<string, unknown> | undefined;
-
-			return {
-				alertId: (parsed.alertId as string) ?? "",
-				beachLocation: (input?.beach_location as string) ?? "",
-				riskLevel: (parsed.riskLevel as string) ?? (decision?.community_characteristics === "Actionable"
-					? ((decision.is_multisign as boolean) ? "unsafe-high" : "unsafe")
-					: "safe"),
-				reporterCount: (parsed.reporterCount as number) ?? 0,
-				firstReportAt: (parsed.firstReportAt as number) ?? 0,
-				lastReportAt: (parsed.lastReportAt as number) ?? 0,
-				serverTimestamp: (parsed.serverTimestamp as number) ?? 0,
-				actionRecommendation: (ml?.action_recommendation as string) ?? "",
-				signDescription: (ml?.sign_description as string) ?? "",
-				triggeredCodes: ((ml?.triggered_lik_codes as string[]) ?? (input?.lik_codes as string[]) ?? []),
-				communityCharacteristics: (decision?.community_characteristics as string) ?? "",
-			};
-		});
-
-		return alerts.reverse().slice(0, 20);
-	} catch (err) {
-		console.error("[broadcast-morning] Failed to fetch alerts:", err);
-		return [];
-	}
-}
 
 async function fetchWeather(): Promise<{ condition: string; windSpeed: number; waveHeight: number }[] | null> {
 	try {
@@ -242,7 +136,7 @@ route.get("/broadcast/morning", async (c) => {
 	console.log("[broadcast-morning] Starting morning broadcast...");
 
 	const [alerts, weather, astronomy] = await Promise.all([
-		fetchAlerts(),
+		listActiveWhatsAppWarnings().catch(() => null),
 		fetchWeather(),
 		fetchAstronomy(),
 	]);
@@ -252,16 +146,10 @@ route.get("/broadcast/morning", async (c) => {
 	sections.push("\u{1F305} SELAMAT PAGI \u2014 Laporan Cuaca Laut");
 	sections.push("");
 
-	const unsafeAlerts = alerts.filter((a) => {
-		const lower = a.riskLevel.toLowerCase();
-		return lower.includes("unsafe");
-	});
-
-	if (unsafeAlerts.length > 0) {
-		sections.push(unsafeAlerts.map(formatAlert).join("\n\n---\n\n"));
+	if (alerts === null) {
+		sections.push("Info peringatan aktif belum dapat diambil.");
 	} else {
-		sections.push("\u2705 Cuaca aman di semua pantai hari ini.");
-		sections.push("Tetap waspada dan perhatikan tanda-tanda alam ya, Bang.");
+		sections.push(alerts.join("\n\n") || noActiveWarning());
 	}
 
 	if (weather) {
@@ -296,7 +184,7 @@ route.get("/broadcast/morning", async (c) => {
 		return c.json({
 			ok: true,
 			sent: true,
-			alertsCount: unsafeAlerts.length,
+			alertsCount: alerts?.length ?? null,
 			weatherAvailable: weather !== null,
 			astronomyAvailable: astronomy !== null,
 		});

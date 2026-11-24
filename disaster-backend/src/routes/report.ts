@@ -1,7 +1,8 @@
 import { Hono } from "hono";
 import { redis } from "../lib/redis";
 import { sendOpenClawAlert } from "../lib/openclaw";
-import { processReport, getActiveWarning, setActiveWarning, getReportTimeRange, resetQueues } from "../lib/crowdsource";
+import { processReport, getActiveWarning, setActiveWarning, getReportEvidence, resetQueues } from "../lib/crowdsource";
+import { formatActiveWarning } from "../lib/whatsapp-status";
 import { persistReport, persistShapPrediction, reportMetadata, persistReportAcknowledgement } from "../lib/bmkg";
 import { classifyObservation, observationMessage, type ObservationTiming } from "../lib/observation-time";
 import { decideWarningLevel, reassure } from "../lib/reassurance";
@@ -24,103 +25,6 @@ import {
 } from "../config";
 import { ALLOWED_BEACH_LOCATIONS } from "../types";
 import type { MlResult, PredictionInput } from "../types";
-
-export const BEACH_DISPLAY_NAMES: Record<string, string> = {
-	pantai_lampuuk: "Pantai Lampuuk",
-	pantai_lhoknga: "Pantai Lhoknga",
-	pantai_ulee_lheue: "Pantai Ulee Lheue",
-	pantai_depok: "Pantai Depok",
-	pantai_samas: "Pantai Samas",
-};
-
-const DANGER_TYPE_MAP: Record<string, string> = {
-	"Wn-1": "Cuaca Ekstrem",
-	"Wn-2": "Cuaca Ekstrem",
-	"Wn-3": "Cuaca Ekstrem",
-	"Wn-4": "Gelombang Tinggi",
-	"Wn-5": "Gelombang Tinggi",
-	"Wn-6": "Cuaca Ekstrem",
-	"Wn-7": "Angin Kencang",
-	"Wn-8": "Cuaca Buruk",
-	"Wn-9": "Hujan Lebat",
-	"Wn-13": "Cuaca Buruk",
-};
-
-function formatWhatsAppAlert(params: {
-	beachLocation: string;
-	communityCharacteristics: string;
-	actionRecommendation: string;
-	signDescription: string;
-	reporterCount: number;
-	triggeredCodes: string[];
-	serverTimestamp: number;
-	firstReportAt: number;
-	lastReportAt: number;
-	activeWarningTtlSeconds: number;
-}): string {
-	const {
-		beachLocation,
-		communityCharacteristics,
-		actionRecommendation,
-		signDescription,
-		reporterCount,
-		triggeredCodes,
-		serverTimestamp,
-		firstReportAt,
-		lastReportAt,
-		activeWarningTtlSeconds,
-	} = params;
-
-	const beachName = BEACH_DISPLAY_NAMES[beachLocation] ?? beachLocation;
-
-	const dangerTypes = [...new Set(triggeredCodes.map((c) => DANGER_TYPE_MAP[c] ?? "Bahaya").filter(Boolean))];
-	const dangerLabel = dangerTypes.length > 0 ? dangerTypes.join(" & ") : "Bahaya";
-
-	const dateStr = new Date(serverTimestamp).toLocaleDateString("id-ID", {
-		day: "numeric",
-		month: "long",
-		year: "numeric",
-	});
-
-	const startStr = new Date(firstReportAt).toLocaleString("id-ID", {
-		day: "numeric",
-		month: "long",
-		year: "numeric",
-		hour: "2-digit",
-		minute: "2-digit",
-	});
-
-	const endStr = new Date(lastReportAt).toLocaleString("id-ID", {
-		day: "numeric",
-		month: "long",
-		year: "numeric",
-		hour: "2-digit",
-		minute: "2-digit",
-	});
-
-	const signLines = signDescription
-		.split(" | ")
-		.filter((s) => s.trim().length > 0)
-		.map((s) => `- ${s.trim()}`);
-
-	const riskLabel = communityCharacteristics === "Actionable" ? "Risiko Tinggi" : "Risiko Rendah";
-
-	const lines = [
-		`⚠️ *Rekomendasi Aksi Prakiraan ${dangerLabel} di ${beachName}*`,
-		``,
-		`📅 ${dateStr}`,
-		`👥 Dilaporkan oleh ${reporterCount} nelayan`,
-		`🕐 Mulai: ${startStr} | Berakhir: ${endStr}`,
-		``,
-		`🌊 *Tanda Alam Terdeteksi:*`,
-		...signLines,
-		``,
-		`📋 *Rekomendasi Aksi:*`,
-		`[${riskLabel}] ${actionRecommendation}`,
-	];
-
-	return lines.join("\n");
-}
 
 const route = new Hono();
 const REPORT_DEDUPE_TTL_SECONDS = 7 * 24 * 60 * 60;
@@ -424,9 +328,7 @@ route.post("/report", async (c) => {
 		const shouldDistribute = reassuranceFinalLevel !== "NORMAL";
 		const riskLevel = reassuranceFinalLevel.toLowerCase();
 
-		const reporterCount = currentCodes.reduce((sum, code) => sum + (codeCounts[code] ?? 0), 0);
-
-		const timeRange = await getReportTimeRange(beachLocation, currentCodes);
+		const evidence = await getReportEvidence(beachLocation, currentCodes, LIVE_OBSERVATION_WINDOW_MS);
 
 		const alertEvent = {
 			eventType: "DISASTER_ALERT",
@@ -435,9 +337,7 @@ route.post("/report", async (c) => {
 			serverTimestamp,
 			beachLocation,
 			riskLevel,
-			reporterCount,
-			firstReportAt: timeRange.firstReportAt,
-			lastReportAt: timeRange.lastReportAt,
+			...evidence,
 			client: {
 				clientReportId: clientReportId ?? null,
 				createdAtClient: createdAtClient ?? null,
@@ -461,7 +361,7 @@ route.post("/report", async (c) => {
 			...activeCodes,
 			...result.active_warning,
 		])];
-		await setActiveWarning(beachLocation, mergedCodes, alertEvent.alertId, ACTIVE_WARNING_TTL_SECONDS, alertEvent);
+		if (shouldDistribute) await setActiveWarning(beachLocation, mergedCodes, alertEvent.alertId, ACTIVE_WARNING_TTL_SECONDS, alertEvent);
 
 		const alertJson = JSON.stringify(alertEvent);
 
@@ -492,19 +392,8 @@ route.post("/report", async (c) => {
 		}
 
 		if (channel !== "WHATSAPP" && shouldDistribute) {
-			const alertText = formatWhatsAppAlert({
-				beachLocation,
-				communityCharacteristics: result.community_characteristics,
-				actionRecommendation: result.action_recommendation,
-				signDescription: result.sign_description,
-				reporterCount,
-				triggeredCodes: currentCodes,
-				serverTimestamp,
-				firstReportAt: timeRange.firstReportAt,
-				lastReportAt: timeRange.lastReportAt,
-				activeWarningTtlSeconds: ACTIVE_WARNING_TTL_SECONDS,
-			});
-			await sendOpenClawAlert(alertText);
+			const alertText = formatActiveWarning(beachLocation, alertEvent);
+			if (alertText) await sendOpenClawAlert(alertText);
 		}
 
 		// Reset the crowdsource queue for the triggered codes so a fresh batch of

@@ -1,7 +1,8 @@
 import { Hono } from "hono";
 import { redis } from "../lib/redis";
 import { sendOpenClawAlert } from "../lib/openclaw";
-import { processReport, getActiveWarning, setActiveWarning, getReportTimeRange, resetQueues } from "../lib/crowdsource";
+import { processReport, getActiveWarning, setActiveWarning, getReportEvidence, resetQueues } from "../lib/crowdsource";
+import { formatActiveWarning } from "../lib/whatsapp-status";
 import { persistReport, persistShapPrediction, reportMetadata, persistReportAcknowledgement } from "../lib/bmkg";
 import { classifyObservation, observationMessage, type ObservationTiming } from "../lib/observation-time";
 import { decideWarningLevel, reassure } from "../lib/reassurance";
@@ -79,7 +80,8 @@ route.get("/report/submit", async (c) => {
 
 	const serverTimestamp = Date.now();
 	const lockKey = messageId ? `reports:wa:lock:${messageId}` : null;
-	if (lockKey && await redis.set(lockKey, "1", { NX: true, EX: 60 }) !== "OK") return c.json({ ok: false, error: "Report is processing; retry shortly" }, 409);
+	const lockOwner = crypto.randomUUID();
+	if (lockKey && await redis.set(lockKey, lockOwner, { NX: true, EX: 60 }) !== "OK") return c.json({ ok: false, error: "Report is processing; retry shortly" }, 409);
 	try {
 		const timing = classifyObservation(observedAt, createdAtClient, receivedAtServer, LIVE_OBSERVATION_WINDOW_MS);
 		const savedReport = await persistReport({
@@ -159,6 +161,7 @@ route.get("/report/submit", async (c) => {
 			method: "POST",
 			headers: { "content-type": "application/json" },
 			body: JSON.stringify(mlPayload),
+			signal: AbortSignal.timeout(15_000),
 		});
 
 		if (!mlRes.ok) {
@@ -207,8 +210,7 @@ route.get("/report/submit", async (c) => {
 			decideWarningLevel(result.community_characteristics, "NORMAL", isMultisign).finalLevel;
 		const shouldDistribute = reassuranceFinalLevel !== "NORMAL";
 		const riskLevel = reassuranceFinalLevel.toLowerCase();
-		const reporterCount = currentCodes.reduce((sum, code) => sum + (codeCounts[code] ?? 0), 0);
-		const timeRange = await getReportTimeRange(beachLocation, currentCodes);
+		const evidence = await getReportEvidence(beachLocation, currentCodes, LIVE_OBSERVATION_WINDOW_MS);
 
 		const alertEvent = {
 			eventType: "DISASTER_ALERT",
@@ -217,9 +219,7 @@ route.get("/report/submit", async (c) => {
 			serverTimestamp,
 			beachLocation,
 			riskLevel,
-			reporterCount,
-			firstReportAt: timeRange.firstReportAt,
-			lastReportAt: timeRange.lastReportAt,
+			...evidence,
 			client: {
 				clientReportId: null,
 				createdAtClient: createdAtClient ?? null,
@@ -242,7 +242,7 @@ route.get("/report/submit", async (c) => {
 			...activeCodes,
 			...result.active_warning,
 		])];
-		await setActiveWarning(beachLocation, mergedCodes, alertEvent.alertId, ACTIVE_WARNING_TTL_SECONDS, alertEvent);
+		if (shouldDistribute) await setActiveWarning(beachLocation, mergedCodes, alertEvent.alertId, ACTIVE_WARNING_TTL_SECONDS, alertEvent);
 
 		const alertJson = JSON.stringify(alertEvent);
 
@@ -265,23 +265,8 @@ route.get("/report/submit", async (c) => {
 			console.log("[report-submit] published IoT MQTT alert", iotResult.topic);
 		}
 
-		if (isWA && shouldDistribute) {
-			const riskLabel =
-				alertEvent.riskLevel === "siaga" || alertEvent.riskLevel === "ekstrem"
-					? "🔴 BAHAYA"
-					: alertEvent.riskLevel === "waspada"
-						? "🟡 WASPADA"
-						: "✅ Aman";
-			const alertText = [
-				`⚠️ PERINGATAN — ${riskLabel} di ${beachLocation.replace(/_/g, " ")}`,
-				`👥 Dilaporkan oleh ${alertEvent.reporterCount} nelayan`,
-				`Tanda: ${currentCodes.join(", ")}`,
-				`Rekomendasi: ${alertEvent.ml?.action_recommendation ?? "Tidak ada rekomendasi"}`,
-				"Peringatan sedang dikirim ke semua nelayan.",
-			].join("\n");
-			await sendOpenClawAlert(alertText);
-			console.log("[report-submit] sent WhatsApp alert broadcast");
-		}
+		const alertText = isWA && shouldDistribute ? formatActiveWarning(beachLocation, alertEvent) : null;
+		if (alertText) await sendOpenClawAlert(alertText, c.req.header("x-whatsapp-reply-chat"));
 
 		await resetQueues(beachLocation, currentCodes);
 		console.log("[report-submit] reset queues for", beachLocation, "codes:", currentCodes);
@@ -297,7 +282,9 @@ route.get("/report/submit", async (c) => {
 			reportCounts: codeCounts,
 		}));
 	} finally {
-		if (lockKey) await redis.del(lockKey);
+		if (lockKey) await redis.eval("if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0", {
+			keys: [lockKey], arguments: [lockOwner],
+		}).catch((error) => console.error("[report-submit] could not release processing lock:", error));
 	}
 });
 

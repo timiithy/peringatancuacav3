@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { parseLaporCommand } from "./whatsapp-commands";
+import { parseLaporCommand, parsePeringatanCommand } from "./whatsapp-commands";
 
 test.each(Array.from({ length: 17 }, (_, i) => i + 1))(
 	"WhatsApp accepts explicit Wn-%i without adding signs from prose", (number) => {
@@ -31,7 +31,140 @@ test.each([
 });
 
 test("existing wave and wind commands still work", () => {
-	expect(parseLaporCommand("!lapor lampuuk ombak besar angin kencang")).toEqual({
+	expect(parseLaporCommand("!lapor lampuuk ombak besar peralihan angin")).toEqual({
 		ok: true, beachLocation: "pantai_lampuuk", likCodes: ["Wn-4", "Wn-7"],
 	});
 });
+
+test.each([
+	["Bantai lampu", "pantai_lampuuk"],
+	["Pantai lampuk", "pantai_lampuuk"],
+	["Ule-le-ue", "pantai_ulee_lheue"],
+	["Uleh, Leue", "pantai_ulee_lheue"],
+	["Uleh. Leue", "pantai_ulee_lheue"],
+	["ULHEE", "pantai_ulee_lheue"],
+	["Ulee   Lheue", "pantai_ulee_lheue"],
+	["Pantai Sama", "pantai_samas"],
+	["Lok Ngah", "pantai_lhoknga"],
+	["Lo ngak", "pantai_lhoknga"],
+	["Rangah", "pantai_lhoknga"],
+	["De-Pok", "pantai_depok"],
+])("resolves beach spelling %s", (name, beachLocation) => {
+	expect(parseLaporCommand(`!lapor ${name}, ombak besar`)).toEqual({
+		ok: true, beachLocation, likCodes: ["Wn-4"],
+	});
+});
+
+test.each(["Deopk", "Depokk", "Dpok", "Depuk"])("accepts a one-edit beach typo %s", (name) => {
+	expect(parseLaporCommand(`Lapor ${name}, ombak besar`)).toEqual({
+		ok: true, beachLocation: "pantai_depok", likCodes: ["Wn-4"],
+	});
+});
+
+test.each([
+	["awal turun", "Wn-1"],
+	["awan bergumpal", "Wn-2"],
+	["gumpalan awal tampak saling mendekat", "Wn-2"],
+	["Kliat", "Wn-3"],
+	["glombang tinggi", "Wn-4"],
+	["belum bang besar", "Wn-4"],
+	["lumba-lumba menggiring perahu", "Wn-5"],
+	["camar terbang tergesa sambil bersuara keras", "Wn-6"],
+	["amin barat ke timur", "Wn-7"],
+	["amin barat beralih ke amin timur", "Wn-7"],
+	["langitnya berawan", "Wn-8"],
+	["langit tertutup awal tebal saat amin timur", "Wn-9"],
+	["langit cerah tanpa awan saat amin barat", "Wn-10"],
+	["terdengar gemuruh", "Wn-11"],
+	["bintang berkedip saat angin barat", "Wn-12"],
+	["bintangnya nggak kelihatan saat angin timur", "Wn-13"],
+	["tidak terlihat bintang saat angin timur", "Wn-13"],
+	["bintang sejajar dengan bulan", "Wn-14"],
+	["lipas beterbangan", "Wn-15"],
+	["bulan di antara dua capit kalajengking", "Wn-16"],
+	["ikan paus muncul ke permukaan dan mengibaskan ekor", "Wn-17"],
+])("matches the observation variant %s", (description, code) => {
+	expect(parseLaporCommand(`${description} di pantai Lampuuk`)).toEqual({
+		ok: true, beachLocation: "pantai_lampuuk", likCodes: [code],
+	});
+});
+
+test("fuzzy matching accepts separate positive observations in free word order", () => {
+	expect(parseLaporCommand("Ombaknya bsar sama anginnya barat ke timru di Deopk")).toEqual({
+		ok: true, beachLocation: "pantai_depok", likCodes: ["Wn-4", "Wn-7"],
+	});
+	expect(parseLaporCommand("!lapor Depok awna turun dan suara gemurh")).toEqual({
+		ok: true, beachLocation: "pantai_depok", likCodes: ["Wn-1", "Wn-11"],
+	});
+});
+
+test.each([
+	"!lapor sama nelayan ombak besar",
+	"!lapor ombak besar sama hujan",
+	"!lapor Depok dan Samas ombak besar",
+	"!lapor Lampuuk dan di Deopk ombak besar",
+	"!lapor Lampuukk dan Deopk ombak besar",
+	"!lapor Depxx ombak besar",
+])("leaves the location unresolved in %s", (report) => {
+	expect(parseLaporCommand(report)).toEqual({ ok: false, missing: "location" });
+});
+
+test.each([
+	"amin bilang awal minggu",
+	"gelombang, awan, angin",
+	"tidak ada ombak besar dan angin kencang",
+	"tidak ada suara gemuruh keras",
+	"bintang tidak dekat bulan; kecoa tidak terbang; paus tidak muncul ke permukaan",
+])("does not infer an observation from %s", (description) => {
+	expect(parseLaporCommand(`!lapor Lampuuk ${description}`)).toEqual({ ok: false, missing: "signs" });
+});
+
+test("negation stops before a contrasting positive observation", () => {
+	expect(parseLaporCommand("!lapor Lampuuk tidak ada ombak besar tapi amin barat ke timur")).toEqual({
+		ok: true, beachLocation: "pantai_lampuuk", likCodes: ["Wn-7"],
+	});
+});
+
+test("alert lookup accepts the same normalized beach names", () => {
+	expect(parsePeringatanCommand("!peringatan di Deopk")).toBe("pantai_depok");
+	expect(parsePeringatanCommand("!peringatan Uleh, Leue")).toBe("pantai_ulee_lheue");
+	expect(parsePeringatanCommand("!peringatan")).toBeNull();
+});
+
+test("an observation list captures both indicators but a compound observation remains one", () => {
+	expect(parseLaporCommand("Aku mau lapor awan turun bergerombol dan ombak besar di Pantai Samas")).toEqual({
+		ok: true, beachLocation: "pantai_samas", likCodes: ["Wn-1", "Wn-4"],
+	});
+	expect(parseLaporCommand("!lapor Samas awan turun dan membentuk gumpalan")).toEqual({
+		ok: true, beachLocation: "pantai_samas", likCodes: ["Wn-1"],
+	});
+	expect(parseLaporCommand("!lapor Samas awan turun dan bergumpal")).toEqual({
+		ok: true, beachLocation: "pantai_samas", likCodes: ["Wn-1"],
+	});
+	expect(parseLaporCommand("!lapor Samas awn glp dan bergumpal")).toEqual({
+		ok: true, beachLocation: "pantai_samas", likCodes: ["Wn-2"],
+	});
+	expect(parseLaporCommand("!lapor Samas hujan deras dan angin timur")).toEqual({
+		ok: true, beachLocation: "pantai_samas", likCodes: ["Wn-9"],
+	});
+	expect(parseLaporCommand("!lapor Samas paus muncul ke permukaan dan mengibaskan ekor dan petir")).toEqual({
+		ok: true, beachLocation: "pantai_samas", likCodes: ["Wn-17", "Wn-3"],
+	});
+});
+
+test.each(["awan gelap", "awn gelap", "awn glp"])("asks the same question about %s", (phrase) => {
+	expect(parseLaporCommand(`!lapor Samas ${phrase}`)).toEqual({
+		ok: false, missing: "signs", clarification: "Awannya turun, bergumpal atau menyatu, atau menutupi langit?",
+	});
+	expect(parseLaporCommand(`!lapor Samas ${phrase} menutupi langit`)).toEqual({
+		ok: true, beachLocation: "pantai_samas", likCodes: ["Wn-8"],
+	});
+});
+
+test.each(["hujan deras", "angin kencang", "air laut naik", "angin puting beliung", "cuaca buruk", "paus muncul ke permukaan"])(
+	"requests clarification before recording %s even with another recognized sign", (phrase) => {
+		expect(parseLaporCommand(`!lapor Samas ombak besar dan ${phrase}`)).toMatchObject({
+			ok: false, missing: "signs", clarification: expect.any(String),
+		});
+	},
+);

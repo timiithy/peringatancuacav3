@@ -1,4 +1,7 @@
 import { redis } from "./redis";
+import { inArray } from "drizzle-orm";
+import { getDb } from "../db";
+import { reports } from "../db/schema";
 
 export const QUEUE_PREFIX = "reports:observed:v1";
 const WARNING_PREFIX = "warnings:active";
@@ -44,27 +47,34 @@ export async function processReport(
 	return { triggeredCodes, codeCounts };
 }
 
-export async function getReportTimeRange(
+export async function getReportEvidence(
 	beachLocation: string,
 	codes: string[],
-): Promise<{ firstReportAt: number; lastReportAt: number }> {
-	let minTs = Infinity;
-	let maxTs = 0;
-	for (const code of codes) {
+	windowMs: number,
+): Promise<{ reportCount: number; reporterCount: number; firstReportAt: number; lastReportAt: number }> {
+	const now = Date.now();
+	const observations = await Promise.all(codes.map((code) => {
 		const key = `${QUEUE_PREFIX}:${beachLocation}:${code.toLowerCase()}`;
-		const earliest = await redis.zRangeWithScores(key, 0, 0);
-		const latest = await redis.zRangeWithScores(key, -1, -1);
-		if (earliest[0]) {
-			if (earliest[0].score < minTs) minTs = earliest[0].score;
-		}
-		if (latest[0]) {
-			if (latest[0].score > maxTs) maxTs = latest[0].score;
+		return redis.zRangeByScoreWithScores(key, now - windowMs, now);
+	}));
+	const reportIds = new Set<string>();
+	let firstReportAt = now;
+	let lastReportAt = 0;
+	for (const entries of observations) {
+		for (const { value, score } of entries) {
+			reportIds.add(value);
+			firstReportAt = Math.min(firstReportAt, score);
+			lastReportAt = Math.max(lastReportAt, score);
 		}
 	}
-	return {
-		firstReportAt: minTs === Infinity ? Date.now() : minTs,
-		lastReportAt: maxTs === 0 ? Date.now() : maxTs,
-	};
+	const reporterIds = new Set<string>();
+	const ids = [...reportIds];
+	for (let start = 0; start < ids.length; start += 500) {
+		const rows = await getDb().selectDistinct({ reporterId: reports.reporterId })
+			.from(reports).where(inArray(reports.id, ids.slice(start, start + 500)));
+		for (const { reporterId } of rows) if (reporterId) reporterIds.add(reporterId);
+	}
+	return { reportCount: ids.length, reporterCount: reporterIds.size, firstReportAt, lastReportAt: lastReportAt || now };
 }
 
 export async function resetQueues(beachLocation: string, codes: string[]): Promise<void> {
@@ -79,7 +89,14 @@ export async function getActiveWarning(beachLocation: string): Promise<ActiveWar
 	const val = await redis.get(key);
 	if (!val) return null;
 	try {
-		return JSON.parse(val) as ActiveWarning;
+		const warning = JSON.parse(val) as ActiveWarning | null;
+		if (!warning || !Array.isArray(warning.codes)) return null;
+		const decision = warning.alertEvent?.decision as { final_risk_level?: string; shouldDistribute?: boolean } | undefined;
+		const reassurance = warning.alertEvent?.reassurance as { finalLevel?: string } | undefined;
+		const level = decision?.final_risk_level ?? reassurance?.finalLevel ?? warning.alertEvent?.riskLevel;
+		// Earlier backends also stored NORMAL evaluations under this active key.
+		if (decision?.shouldDistribute === false || (typeof level === "string" && /^(?:normal|safe)$/i.test(level))) return null;
+		return warning;
 	} catch {
 		return null;
 	}

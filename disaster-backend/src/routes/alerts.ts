@@ -39,6 +39,7 @@ route.get("/alerts", async (c) => {
 			riskLevel: (parsed.riskLevel as string)
 				?? deriveRiskLevel(decision),
 			reporterCount: (parsed.reporterCount as number) ?? 0,
+			...(typeof parsed.reportCount === "number" && { reportCount: parsed.reportCount }),
 			firstReportAt: (parsed.firstReportAt as number) ?? 0,
 			lastReportAt: (parsed.lastReportAt as number) ?? 0,
 			communityCharacteristics: (decision?.community_characteristics as string) ?? "",
