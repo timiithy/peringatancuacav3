@@ -12,6 +12,8 @@ import {
 	JWT_AUTH_ENABLED,
 	JWT_PUBLIC_PATHS,
 	ML_BASE_URL,
+	ENABLE_IOT_MQTT_DELIVERY,
+	OPENCLAW_BROADCAST_GROUPS,
 	PUSH_SUBSCRIPTIONS_HASH,
 	REPORT_SYNC_STREAM,
 } from "../config";
@@ -41,7 +43,10 @@ route.get("/health", async (c) => {
 				sse: ENABLE_SSE_DELIVERY,
 				ws: ENABLE_WS_DELIVERY,
 				push: ENABLE_PUSH_DELIVERY,
+				iotMqtt: ENABLE_IOT_MQTT_DELIVERY,
+				whatsappBroadcast: OPENCLAW_BROADCAST_GROUPS.length > 0,
 			},
+			whatsapp: { rawVoiceTranscripts: true },
 			auth: {
 				enabled: JWT_AUTH_ENABLED,
 				publicPaths: JWT_PUBLIC_PATHS,

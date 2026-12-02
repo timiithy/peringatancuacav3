@@ -16,11 +16,13 @@ mock.module("../config", () => ({
 	AUTH_USER_IDENTITY_KEY_PREFIX: "auth:users:identity:",
 	AUTH_USER_KEY_PREFIX: "auth:users:",
 	ENABLE_PUSH_DELIVERY: true,
+	ENABLE_IOT_MQTT_DELIVERY: false,
 	ENABLE_SSE_DELIVERY: true,
 	ENABLE_WS_DELIVERY: true,
 	JWT_AUTH_ENABLED: false,
 	JWT_PUBLIC_PATHS: [],
 	ML_BASE_URL: "http://localhost:8000",
+	OPENCLAW_BROADCAST_GROUPS: [],
 	PUSH_SUBSCRIPTIONS_HASH: "alerts:push:subscriptions",
 	REPORT_SYNC_STREAM: "reports:sync",
 }));
@@ -47,11 +49,11 @@ describe("GET /api/health", () => {
 		const body = await res.json();
 
 		expect(res.status).toBe(200);
-		expect(body.ok).toBe(true);
-		expect(body.redis).toBe("PONG");
-		expect(body.push.subscriptions).toBe(3);
-		expect(body.delivery.sse).toBe(true);
-		expect(body.delivery.ws).toBe(true);
+		expect(body).toMatchObject({
+			ok: true, redis: "PONG", push: { subscriptions: 3 },
+			delivery: { sse: true, ws: true, iotMqtt: false, whatsappBroadcast: false },
+			whatsapp: { rawVoiceTranscripts: true },
+		});
 	});
 
 	test("includes stream names", async () => {
@@ -61,7 +63,6 @@ describe("GET /api/health", () => {
 		const res = await app.request("/api/health");
 		const body = await res.json();
 
-		expect(body.streams.alerts).toBe("alerts:stream");
-		expect(body.streams.acks).toBe("alerts:acks");
+		expect(body).toMatchObject({ streams: { alerts: "alerts:stream", acks: "alerts:acks" } });
 	});
 });

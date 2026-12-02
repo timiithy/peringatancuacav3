@@ -1,5 +1,31 @@
 import { expect, test } from "bun:test";
-import { parseLaporCommand, parsePeringatanCommand } from "./whatsapp-commands";
+import { matchWhatsAppCommand, parseLaporCommand, parsePeringatanCommand, voiceSaysNow } from "./whatsapp-commands";
+
+test("normalizes a spoken command before classifying it and preserves clause boundaries", () => {
+	expect(matchWhatsAppCommand(" Ｈａｌｏ,   ＬＡＰＯＲ？ Tidak ada ombak besar.\r\nPetir di Lampuuk sekarang.", true)).toEqual({
+		command: "lapor", body: "tidak ada ombak besar.\npetir di lampuuk sekarang.",
+		normalizedText: "halo, lapor? tidak ada ombak besar.\npetir di lampuuk sekarang.",
+	});
+	expect(matchWhatsAppCommand("Peringatan Lampuuk", true)?.command).toBe("peringatan");
+	expect(matchWhatsAppCommand("Peringatan Lampuuk", false)).toBeNull();
+});
+
+test("near commands can clarify grounded input without reading ordinary speech as a report", () => {
+	expect(matchWhatsAppCommand("Ngapor? Ombak besar di Pantai Lampuk sekarang.", true)?.command).toBe("clarify");
+	expect(matchWhatsAppCommand("Lpaor, petir di Pantai Lampuk.", true)?.command).toBe("clarify");
+	expect(matchWhatsAppCommand("!lpaor", false)?.command).toBe("clarify");
+	expect(matchWhatsAppCommand("Saya lapar di Pantai Lampuuk sekarang", true)).toBeNull();
+	expect(matchWhatsAppCommand("Lapar, ombak besar di Pantai Lampuuk", true)?.command).toBe("clarify");
+	expect(matchWhatsAppCommand("Ngapor? Tidak ada ombak besar di Pantai Lampuuk", true)).toBeNull();
+	expect(matchWhatsAppCommand("Apakah kamu sudah lapor?", true)).toBeNull();
+});
+
+test("spoken observation time requires an unqualified sekarang", () => {
+	expect(voiceSaysNow("ombak besar di Lampuuk waktu sekarang.")).toBe(true);
+	expect(voiceSaysNow("ombak besar tadi di Lampuuk sekarang.")).toBe(false);
+	expect(voiceSaysNow("ombak besar dua menit sebelum sekarang.")).toBe(false);
+	expect(voiceSaysNow("ombak besar di Lampuuk, bukan sekarang.")).toBe(false);
+});
 
 test.each(Array.from({ length: 17 }, (_, i) => i + 1))(
 	"WhatsApp accepts explicit Wn-%i without adding signs from prose", (number) => {

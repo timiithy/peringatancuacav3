@@ -133,21 +133,17 @@ function words(text: string): string[] {
 	return text.match(/[\p{L}\p{N}]+/gu) ?? [];
 }
 
-const REPORT_START = /^(?:!lapor|(?:\b(?:aku|saya|kami|kita)\s+)?(?:(?:mau|ingin|mohon|hendak|minta|izin|ijin)\s+)?(?:lapor(?:kan)?|melaporkan))\b/;
-const GREETING = /^(?:halo|hai|permisi)[,\s]+/;
-
-export function isReportMessage(text: string): boolean {
-	return REPORT_START.test(text.normalize("NFKC").toLowerCase().trim().replace(GREETING, ""));
-}
+export const REPORT_START = /^(?:!lapor|(?:\b(?:aku|saya|kami|kita)\s+)?(?:(?:mau|ingin|mohon|hendak|minta|izin|ijin)\s+)?(?:lapor(?:kan)?|melaporkan))(?![\p{L}\p{N}_])/u;
+export const GREETING = /^(?:halo|hai|permisi)[,\s]+/;
 
 function reportBody(text: string): string {
 	return text.normalize("NFKC").toLowerCase().trim()
 		.replace(GREETING, "").replace(REPORT_START, "").replace(/^!?peringatan\b/, "")
-		.replace(/\bwaktu=\S+/g, " ");
+		.replace(/\bwaktu[ \t]*=[ \t]*\S+/g, " ");
 }
 
 // Damerau–Levenshtein with a cutoff of one, excluding equality.
-function oneEditAway(actual: string, expected: string): boolean {
+export function oneEditAway(actual: string, expected: string): boolean {
 	const lengthDifference = actual.length - expected.length;
 	if (Math.abs(lengthDifference) > 1 || actual === expected) return false;
 

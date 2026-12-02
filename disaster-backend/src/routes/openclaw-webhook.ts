@@ -5,13 +5,15 @@ import { parseMessageTimestamp } from "../lib/observation-time";
 import { OPENCLAW_WEBHOOK_TOKEN } from "../config";
 import { gatewayAuth } from "../middleware/gatewayAuth";
 import { normalizeWhatsAppSender } from "../lib/reporter";
-import { isReportMessage } from "../lib/whatsapp-report-text";
 import { beachName, formatActiveWarning, formatObservationList, listActiveWhatsAppWarnings, noActiveWarning, type WarningResult } from "../lib/whatsapp-status";
 import {
 	parseLaporCommand,
 	parsePeringatanCommand,
 	getMissingLocationMessage,
 	getMissingSignsMessage,
+	matchWhatsAppCommand,
+	MAX_VOICE_TRANSCRIPT_LENGTH,
+	voiceSaysNow,
 } from "../lib/whatsapp-commands";
 
 const route = new Hono();
@@ -28,11 +30,13 @@ type OpenClawWebhookEvent = {
 	timestamp?: number | string;
 	observedAt?: number | string;
 	replyMode?: "inline";
+	inputSource?: "voice";
 };
 
 const EXPERIMENT_ID_REGEX = /\[([A-Z0-9-]+)\]/;
 const REPORT_FAILURE = "Laporan belum dapat dikonfirmasi karena pemrosesan gagal. Silakan coba kirim lagi.";
 const STATUS_FAILURE = "Info peringatan belum dapat diambil. Silakan coba lagi.";
+const COMMAND_CLARIFICATION = "Perintah belum jelas. Mulai ulang pesan dengan Lapor untuk mencatat pengamatan, atau Peringatan untuk melihat peringatan aktif.";
 const COMMAND_CLAIM_SECONDS = 120;
 const COMMAND_RECEIPT_SECONDS = 7 * 24 * 60 * 60;
 
@@ -72,7 +76,7 @@ function stableMessageId(event: OpenClawWebhookEvent, target: string, text: stri
 	return `fallback:${new Bun.CryptoHasher("sha256").update(JSON.stringify([target, sender, timestamp, text])).digest("hex")}`;
 }
 
-async function handleLapor(text: string, chatId: string, event: OpenClawWebhookEvent): Promise<string> {
+async function handleLapor(text: string, chatId: string, event: OpenClawWebhookEvent, normalizedText: string): Promise<string> {
 	const result = parseLaporCommand(text);
 
 	if (!result.ok) {
@@ -86,9 +90,12 @@ async function handleLapor(text: string, chatId: string, event: OpenClawWebhookE
 		channel: "WA",
 	});
 	const createdAtClient = parseMessageTimestamp(event.timestamp);
-	const timeToken = text.match(/\bwaktu=(\S+)/i)?.[1];
+	const voice = event.inputSource === "voice";
+	const explicitTime = /\bwaktu\s*=\s*(\S+)/i.exec(text);
+	const timeToken = voice ? explicitTime?.[1]?.replace(/[.!?,;]+$/, "") : text.match(/\bwaktu=(\S+)/i)?.[1];
+	const speechTime = voice && !/\bwaktu\s*=/.test(text) && voiceSaysNow(text);
 	// "sekarang" means when this message was composed, never webhook receipt.
-	const observedAt = timeToken?.toLowerCase() === "sekarang" && event.observedAt === undefined
+	const observedAt = (timeToken === "sekarang" || speechTime) && event.observedAt === undefined
 		? createdAtClient : parseMessageTimestamp(event.observedAt ?? timeToken);
 	if (createdAtClient !== undefined) params.set("created_at_client", String(createdAtClient));
 	if (observedAt !== undefined) params.set("observed_at", String(observedAt));
@@ -99,8 +106,9 @@ async function handleLapor(text: string, chatId: string, event: OpenClawWebhookE
 	try {
 		const res = await fetch(
 			`http://localhost:3000/api/report/submit?${params.toString()}`,
-			{ headers: {
+			{ ...(voice && { method: "POST", body: JSON.stringify({ rawText: event.text, normalizedText }) }), headers: {
 				authorization: `Bearer ${OPENCLAW_WEBHOOK_TOKEN}`,
+				...(voice && { "content-type": "application/json" }),
 				...(sender && { "x-whatsapp-sender": sender }),
 				"x-whatsapp-reply-chat": chatId,
 			}, signal: AbortSignal.timeout(40_000) },
@@ -134,7 +142,7 @@ async function handleLapor(text: string, chatId: string, event: OpenClawWebhookE
 
 async function handlePeringatan(text: string): Promise<string> {
 	const beachFilter = parsePeringatanCommand(text);
-	if (!beachFilter && text.replace(/^!peringatan\b/i, "").trim()) return getMissingLocationMessage();
+	if (!beachFilter && text) return getMissingLocationMessage();
 
 	try {
 		const replies = await listActiveWhatsAppWarnings(beachFilter);
@@ -154,7 +162,7 @@ route.post("/openclaw/webhook", gatewayAuth, async (c) => {
 		}
 
 		const { direction, from, to, text, messageId, ack } = body;
-		console.log("[openclaw-webhook] Received event:", { direction, from, to, text: text?.substring(0, 100), messageId, ack });
+		console.log("[openclaw-webhook] Received event:", { direction, messageId, ack });
 
 		if (!direction) {
 			console.log("[openclaw-webhook] Missing direction");
@@ -164,7 +172,7 @@ route.post("/openclaw/webhook", gatewayAuth, async (c) => {
 		const timestamp = Date.now();
 		let experimentId: string | null = null;
 
-		if (text) {
+		if (typeof text === "string") {
 			const match = text.match(EXPERIMENT_ID_REGEX);
 			if (match && match[1]) {
 				experimentId = match[1];
@@ -173,15 +181,19 @@ route.post("/openclaw/webhook", gatewayAuth, async (c) => {
 		}
 
 		if (direction === "incoming") {
-			if (!from || !text) {
+			if (!from || typeof text !== "string" || !text.trim()) {
 				console.log("[openclaw-webhook] Missing required fields for incoming");
 				return c.json({ success: false, error: "Missing from or text" }, 400);
 			}
 
-			const cleanText = text.replace(/@\d+\s*/, "").trim();
-			const command = isReportMessage(cleanText) ? "lapor" : /^!peringatan\b/i.test(cleanText) ? "peringatan" : null;
 			const replyTarget = body.chatId || to || from;
 			const inline = body.replyMode === "inline";
+			const voice = body.inputSource === "voice";
+			if (voice && (!inline || typeof messageId !== "string" || !messageId.trim() || messageId.length > 256 || text.length > MAX_VOICE_TRANSCRIPT_LENGTH)) {
+				return c.json({ success: false, error: "Voice input requires inline delivery, a provider message ID, and a bounded transcript" }, 400);
+			}
+			const match = matchWhatsAppCommand(text, voice);
+			const command = match?.command;
 			const originalId = stableMessageId(body, replyTarget, text);
 			const key = command && originalId ? `whatsapp:commands:${originalId}` : null;
 			const token = crypto.randomUUID();
@@ -201,14 +213,14 @@ route.post("/openclaw/webhook", gatewayAuth, async (c) => {
 			const logIncoming = () => redis.xAdd("whatsapp:incoming", "*", {
 				timestamp: String(timestamp),
 				from,
-				text,
+				...(voice && command ? { inputSource: "voice", command } : { text }),
 				...(originalId && { messageId: originalId }),
 				...(body.timestamp !== undefined && { createdAtClient: String(body.timestamp) }),
 				...(body.observedAt !== undefined && { observedAt: String(body.observedAt) }),
 				...(experimentId && { experimentId }),
 			});
-			if (!command) {
-				await logIncoming();
+			if (!match) {
+				if (!voice) await logIncoming();
 				return c.json({ success: true, handled: false });
 			}
 
@@ -216,8 +228,8 @@ route.post("/openclaw/webhook", gatewayAuth, async (c) => {
 			try {
 				await logIncoming();
 				reply = command === "lapor"
-					? await handleLapor(cleanText, replyTarget, { ...body, messageId: originalId })
-					: await handlePeringatan(cleanText);
+					? await handleLapor(match.body, replyTarget, { ...body, messageId: originalId }, match.normalizedText)
+					: command === "peringatan" ? await handlePeringatan(match.body) : COMMAND_CLARIFICATION;
 			} catch (error) {
 				console.error("[openclaw-webhook] command failed:", error);
 				reply = failure;

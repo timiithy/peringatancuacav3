@@ -22,10 +22,11 @@ import type { MlResult } from "../types";
 import { whatsAppReporterId } from "../lib/reporter";
 import { requireGateway } from "../middleware/gatewayAuth";
 import { assessSignCodes, rankedSignCodes, acceptedModelSigns, provisionalMessage, insufficientEvidenceReceipt } from "../lib/strong-wind-signs";
+import { MAX_NORMALIZED_VOICE_TRANSCRIPT_LENGTH, MAX_VOICE_TRANSCRIPT_LENGTH } from "../lib/whatsapp-commands";
 
 const route = new Hono();
 
-route.get("/report/submit", async (c) => {
+route.on(["GET", "POST"], "/report/submit", async (c) => {
 	const receivedAtServer = Date.now();
 	const beachLocation = c.req.query("beach_location")?.trim().toLowerCase();
 	const likCodesStr = c.req.query("lik_codes")?.trim();
@@ -34,8 +35,9 @@ route.get("/report/submit", async (c) => {
 	const messageId = c.req.query("message_id");
 	const channel = c.req.query("channel") || "PWA";
 	const isWA = channel === "WA" || channel === "WHATSAPP";
+	const voice = c.req.method === "POST";
 	// message_id uses the WhatsApp receipt namespace, even for legacy callers.
-	if (isWA || messageId !== undefined) requireGateway(c);
+	if (voice || isWA || messageId !== undefined) requireGateway(c);
 	// Sender attribution is accepted only through the authenticated gateway header.
 	const reporterId = isWA ? whatsAppReporterId(c.req.header("x-whatsapp-sender")) : null;
 
@@ -75,6 +77,15 @@ route.get("/report/submit", async (c) => {
 	const observedAt = observedAtRaw === undefined ? undefined : Number(observedAtRaw);
 	if (observedAt !== undefined && (!Number.isFinite(observedAt) || observedAt <= 0)) return c.json({ ok: false, error: "observed_at must be a positive epoch timestamp" }, 400);
 	if (messageId !== undefined && (!messageId.trim() || messageId.length > 256)) return c.json({ ok: false, error: "invalid message_id" }, 400);
+	let voiceInput: { rawText?: unknown; normalizedText?: unknown } | null = null;
+	if (voice) {
+		voiceInput = await c.req.json<{ rawText?: unknown; normalizedText?: unknown }>().catch(() => null);
+		if (!isWA || !messageId || typeof voiceInput?.rawText !== "string" || !voiceInput.rawText.trim()
+			|| voiceInput.rawText.length > MAX_VOICE_TRANSCRIPT_LENGTH || typeof voiceInput.normalizedText !== "string"
+			|| !voiceInput.normalizedText.trim() || voiceInput.normalizedText.length > MAX_NORMALIZED_VOICE_TRANSCRIPT_LENGTH) {
+			return c.json({ ok: false, error: "invalid WhatsApp voice metadata" }, 400);
+		}
+	}
 
 	const normalizedChannel = isWA ? "WHATSAPP" : "PWA";
 
@@ -87,7 +98,8 @@ route.get("/report/submit", async (c) => {
 		const savedReport = await persistReport({
 			id: messageId ? `whatsapp:${messageId}` : crypto.randomUUID(),
 			beachLocation, reporterId, source: normalizedChannel, naturalSigns: lik_codes,
-			rawBody: { beach_location: beachLocation, lik_codes, createdAtClient, observedAt, messageId, _channel: channel, timing },
+			rawBody: { beach_location: beachLocation, lik_codes, createdAtClient, observedAt, messageId, _channel: channel, timing,
+				...(voiceInput && { voice: { rawText: voiceInput.rawText, normalizedText: voiceInput.normalizedText } }) },
 		});
 		const metadata = reportMetadata(savedReport);
 		if (metadata.acknowledgement) {

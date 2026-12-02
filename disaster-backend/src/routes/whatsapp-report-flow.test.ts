@@ -1,5 +1,6 @@
 import { expect, mock, test } from "bun:test";
 import { Hono } from "hono";
+import { eq } from "drizzle-orm";
 
 process.env.DATABASE_URL = "sqlite://:memory:";
 process.env.OPENCLAW_WEBHOOK_TOKEN = "test-whatsapp-flow";
@@ -46,7 +47,7 @@ mock.module("../lib/reassurance", () => ({
 mock.module("../lib/iot-mqtt", () => ({ publishIotAlertForEvent: async () => ({ published: false }) }));
 
 const { initDb, schema } = await import("../db");
-const { BEACH_THRESHOLDS, ALERTS_STREAM, OPENCLAW_WEBHOOK_TOKEN } = await import("../config");
+const { BEACH_THRESHOLDS, ALERTS_STREAM, OPENCLAW_BROADCAST_GROUPS, OPENCLAW_WEBHOOK_TOKEN } = await import("../config");
 const { OPENCLAW_OUTBOUND_STREAM } = await import("../lib/openclaw");
 const { default: webhook } = await import("./openclaw-webhook");
 const { default: submission } = await import("./report-submit");
@@ -107,4 +108,75 @@ test("one WhatsApp report stores all signs and supports multiple indicators thro
 		globalThis.fetch = originalFetch;
 		BEACH_THRESHOLDS[beach] = originalThreshold;
 	}
+});
+
+test("raw voice notes use the backend parser before SQLite submission", async () => {
+	const originalFetch = globalThis.fetch;
+	const broadcastGroups = OPENCLAW_BROADCAST_GROUPS.splice(0);
+	const predictions: { lik_codes: string[] }[] = [];
+	globalThis.fetch = mock(async (input: string | URL | Request, options?: RequestInit) => {
+		const url = new URL(String(input));
+		if (url.pathname === "/api/report/submit") return app.request(url.toString(), options);
+		if (url.pathname !== "/predict") throw new Error(`Unexpected request to ${url.pathname}`);
+		const payload = JSON.parse(String(options?.body));
+		predictions.push(payload);
+		return Response.json({ triggered_lik_codes: payload.lik_codes, community_characteristics: "Actionable" });
+	}) as unknown as typeof fetch;
+	const sender = "628123456789@s.whatsapp.net";
+	const timestamp = Date.now() - 1000;
+	const incoming = async (messageId: string, text: string, originalTimestamp?: number) => app.request("/api/openclaw/webhook", {
+		method: "POST",
+		headers: { authorization: `Bearer ${OPENCLAW_WEBHOOK_TOKEN}`, "content-type": "application/json" },
+		body: JSON.stringify({ direction: "incoming", from: sender, senderId: sender, messageId,
+			text, timestamp: originalTimestamp, replyMode: "inline", inputSource: "voice" }),
+	});
+	const report = async (id: string) => (await db.select().from(schema.reports).where(eq(schema.reports.id, `whatsapp:${id}`)))[0];
+	try {
+		const rawText = "  ＬＡＰＯＲ？ Ombak besar di Pantai Lampuk  sekarang. ";
+		const replies = await Promise.all([incoming("voice-rank", rawText, timestamp), incoming("voice-rank", rawText, timestamp)]);
+		const results = await Promise.all(replies.map((response) => response.json() as Promise<{ duplicate?: boolean; reply?: string }>));
+		expect(results.filter((result) => result.duplicate === true)).toHaveLength(1);
+		expect(results.find((result) => result.reply)?.reply).toContain("Laporan tercatat");
+		const ranked = await report("voice-rank");
+		expect(ranked?.reporterId).toMatch(/^wa:/);
+		const metadata = JSON.parse(ranked!.rawBody!);
+		expect(metadata).toMatchObject({ observedAt: timestamp, createdAtClient: timestamp,
+			voice: { rawText, normalizedText: "lapor? ombak besar di pantai lampuk sekarang." },
+			acknowledgement: { status: "triggered", inferenceStatus: "evaluated" },
+		});
+		expect(predictions).toEqual([expect.objectContaining({ lik_codes: ["Wn-4"] })]);
+		expect((await db.select().from(schema.shapPredictions)).filter((row) => row.reportId === ranked!.id)).toHaveLength(1);
+
+		const provisional = await incoming("voice-provisional", "Lapor, Wn-17 di Lampuuk sekarang.", timestamp);
+		expect(await provisional.json()).toMatchObject({ command: "lapor", reply: expect.stringContaining("bukti belum cukup") });
+		expect(JSON.parse((await report("voice-provisional"))!.rawBody!).acknowledgement.status).toBe("pending_validation");
+
+		const missingTime = await incoming("voice-no-time", "Lapor, petir di Lampuuk sekarang.");
+		expect(await missingTime.json()).toMatchObject({ reply: expect.stringContaining("Kapan tanda ini terlihat?") });
+		expect(JSON.parse((await report("voice-no-time"))!.rawBody!).acknowledgement.status).toBe("time_uncertain");
+		expect(predictions).toHaveLength(1);
+
+		const ambiguous = await incoming("voice-ambiguous", "Ngapor? Ombak besar di Pantai Lampuk sekarang.", timestamp);
+		expect(await ambiguous.json()).toMatchObject({ command: "clarify", reply: expect.stringContaining("Perintah belum jelas") });
+		expect(await report("voice-ambiguous")).toBeUndefined();
+		const ordinary = await incoming("voice-chat", "Saya lapar di Pantai Lampuuk sekarang.", timestamp);
+		expect(await ordinary.json()).toEqual({ success: true, handled: false });
+		expect(await report("voice-chat")).toBeUndefined();
+		const warning = await incoming("voice-warning", "Peringatan Lampuuk", timestamp);
+		expect(await warning.json()).toMatchObject({ command: "peringatan", handled: true });
+		expect(await report("voice-warning")).toBeUndefined();
+		expect(streams.get(OPENCLAW_OUTBOUND_STREAM)).toBeUndefined();
+	} finally {
+		globalThis.fetch = originalFetch;
+		OPENCLAW_BROADCAST_GROUPS.push(...broadcastGroups);
+	}
+});
+
+test("the voice submission POST requires gateway auth and a stable WhatsApp report ID", async () => {
+	const endpoint = "/api/report/submit?channel=WA&beach_location=pantai_lampuuk&lik_codes=Wn-4";
+	const body = JSON.stringify({ rawText: "Lapor ombak besar di Lampuuk", normalizedText: "lapor ombak besar di lampuuk" });
+	const baseHeaders = { "content-type": "application/json" };
+	expect((await app.request(endpoint, { method: "POST", headers: baseHeaders, body })).status).toBe(401);
+	expect((await app.request(endpoint, { method: "POST", headers: { ...baseHeaders,
+		authorization: `Bearer ${OPENCLAW_WEBHOOK_TOKEN}` }, body })).status).toBe(400);
 });
