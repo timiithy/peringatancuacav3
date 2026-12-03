@@ -48,6 +48,33 @@ def mention_edits(group_id):
     )
 
 
+def internal_hook_edits():
+    plugin_hook = 'if (hookRunner?.hasHooks("message_received")) fireAndForgetBoundedHook('
+    emit_guard = """
+	if (!shouldEmitWhatsAppMessageReceivedHooks({
+		cfg: params.cfg,
+		accountId: params.accountId
+	})) return;
+	emitWhatsAppMessageReceivedHooks({
+		ctx: params.ctx,
+		sessionKey: params.sessionKey
+	});"""
+    return (
+        (plugin_hook, plugin_hook.replace("if (", "if (params.emitPluginHooks !== false && ", 1)),
+        (emit_guard, """
+	const emitPluginHooks = shouldEmitWhatsAppMessageReceivedHooks({
+		cfg: params.cfg,
+		accountId: params.accountId
+	});
+	if (!emitPluginHooks && params.ctx.SamudraBotMentioned !== true) return;
+	emitWhatsAppMessageReceivedHooks({
+		ctx: params.ctx,
+		sessionKey: params.sessionKey,
+		emitPluginHooks
+	});"""),
+    )
+
+
 def replace_once(source, old, new):
     if source.count(old) != 1:
         raise ValueError("The WhatsApp receiver does not have the reviewed mention or debounce code.")
@@ -56,15 +83,22 @@ def replace_once(source, old, new):
 
 def patch_receiver(raw, group_id, original_hash):
     source = raw.decode()
-    edits = mention_edits(group_id)
-    if sha256(raw).hexdigest() == original_hash:
-        for old, new in edits:
-            source = replace_once(source, old, new)
-        return source.encode()
-
-    # Accept a repeat run only if reversing this group's edits recovers the reviewed receiver.
-    for old, new in reversed(edits):
-        source = replace_once(source, new, old)
-    if sha256(source.encode()).hexdigest() != original_hash:
-        raise ValueError("The installed WhatsApp receiver differs from the reviewed version.")
-    return raw
+    previous_edits = mention_edits(group_id)
+    edits = previous_edits + internal_hook_edits()
+    if sha256(raw).hexdigest() != original_hash:
+        # Accept the original tag update and repeat runs of the current update.
+        for installed in (edits, previous_edits):
+            restored = source
+            try:
+                for old, new in reversed(installed):
+                    restored = replace_once(restored, new, old)
+            except ValueError:
+                continue
+            if sha256(restored.encode()).hexdigest() == original_hash:
+                source = restored
+                break
+        else:
+            raise ValueError("The installed WhatsApp receiver differs from the reviewed version.")
+    for old, new in edits:
+        source = replace_once(source, old, new)
+    return source.encode()
