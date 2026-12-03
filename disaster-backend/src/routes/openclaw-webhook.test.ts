@@ -238,6 +238,7 @@ test("T11 asks about a vague sign and records only the clarified observation", a
   await incoming("!lapor langitnya aneh di Pantai Depok", { messageId: "vague-sky" });
   expect(replies[0]).toContain("Bisa jelaskan apa yang terlihat pada bagian “langit aneh”?");
   expect(replies[0]).toContain("Balas dengan tanda alam yang terlihat saja.");
+  expect(replies[0]).not.toContain("tag bot");
   expect(urls).toHaveLength(0);
 
   await incoming("Langit mendung", { messageId: "sky-answer" });
@@ -249,17 +250,20 @@ test("T11 asks about a vague sign and records only the clarified observation", a
 
 test("T12 retains the clear sign through another vague answer, then submits both signs once", async () => {
   const timestamp = Date.parse("2026-10-15T08:00:00+07:00");
-  await incoming("!lapor ombak besar dan airnya terlihat aneh di Pantai Depok", { timestamp, messageId: "mixed-signs" });
+  const chatId = "120363406080394106@g.us";
+  await incoming("!lapor ombak besar dan airnya terlihat aneh di Pantai Depok", { chatId, timestamp, messageId: "mixed-signs" });
   expect(replies[0]).toContain("Ombak besar (Wn-4). Laporan masih tertunda.");
   expect(replies[0]).toContain("“air terlihat aneh”");
+  expect(replies[0]).toContain("Jika membalas dengan teks di grup, tag bot.");
   expect(urls).toHaveLength(0);
 
-  await incoming("Airnya masih aneh", { timestamp: timestamp + 1000, messageId: "still-vague" });
+  await incoming("Airnya masih aneh", { chatId, timestamp: timestamp + 1000, messageId: "still-vague" });
   expect(replies[1]).toContain("Ombak besar (Wn-4). Laporan masih tertunda.");
   expect(replies[1]).toContain("“air masih aneh”");
+  expect(replies[1]).toContain("Jika membalas dengan teks di grup, tag bot.");
   expect(urls).toHaveLength(0);
 
-  const answer = { timestamp: timestamp + 2000, messageId: "mixed-answer" };
+  const answer = { chatId, timestamp: timestamp + 2000, messageId: "mixed-answer" };
   await incoming("Ombaknya tinggi dan petir", answer);
   await incoming("Ombaknya tinggi dan petir", answer);
   expect(urls).toHaveLength(1);

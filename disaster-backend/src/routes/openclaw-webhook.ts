@@ -70,11 +70,16 @@ type DraftAnswer = {
 	| { kind: "clarify"; draft: ReportDraft; reply: string }
 );
 
-function askForSigns(likCodes: string[], question: string): string {
+function askForDetail(question: string, detail: string, chatId: string): string {
+	const groupHint = chatId.endsWith("@g.us") ? " Jika membalas dengan teks di grup, tag bot." : "";
+	return `${question} Balas dengan ${detail} saja.${groupHint}`;
+}
+
+function askForSigns(likCodes: string[], question: string, chatId: string): string {
 	const retained = likCodes.length
 		? `Tanda yang dipahami — ${formatObservationList(likCodes)}. Laporan masih tertunda.\n`
 		: "";
-	return `${retained}${question} Balas dengan tanda alam yang terlihat saja.`;
+	return askForDetail(`${retained}${question}`, "tanda alam yang terlihat", chatId);
 }
 
 function reportDraftKey(chatId: string, sender: string): string {
@@ -83,7 +88,9 @@ function reportDraftKey(chatId: string, sender: string): string {
 	return `whatsapp:report-draft:${scope}`;
 }
 
-async function findDraftAnswer(key: string, text: string, timestamp: OpenClawWebhookEvent["timestamp"]): Promise<DraftAnswer | null> {
+async function findDraftAnswer(
+	key: string, text: string, timestamp: OpenClawWebhookEvent["timestamp"], chatId: string,
+): Promise<DraftAnswer | null> {
 	const stored = await redis.get(key);
 	if (!stored) return null;
 	const draft = JSON.parse(stored) as ReportDraft;
@@ -106,7 +113,7 @@ async function findDraftAnswer(key: string, text: string, timestamp: OpenClawWeb
 			return {
 				kind: "clarify", key, stored,
 				draft: { ...draft, likCodes, clarifications },
-				reply: askForSigns(likCodes, clarifications[0]),
+				reply: askForSigns(likCodes, clarifications[0], chatId),
 			};
 		}
 	}
@@ -185,7 +192,7 @@ async function startLapor(input: ReportInput, chatId: string, sender: string | n
 	if (draftKey && input.messageId && needsLocation !== needsSigns) {
 		const draft: ReportDraft = { input, beachLocation, likCodes, clarifications };
 		await redis.set(draftKey, JSON.stringify(draft), { EX: DRAFT_TTL_SECONDS });
-		return beachLocation ? askForSigns(likCodes, question) : `${question} Balas dengan nama pantainya saja.`;
+		return beachLocation ? askForSigns(likCodes, question, chatId) : askForDetail(question, "nama pantainya", chatId);
 	}
 
 	if (draftKey) await redis.del(draftKey);
@@ -306,7 +313,7 @@ route.post("/openclaw/webhook", gatewayAuth, async (c) => {
 			const sender = normalizeWhatsAppSender(body.senderId === undefined ? from : body.senderId);
 			const draftKey = sender && originalId && text.length <= MAX_VOICE_TRANSCRIPT_LENGTH
 				? reportDraftKey(replyTarget, sender) : null;
-			const answer = !match && draftKey ? await findDraftAnswer(draftKey, text, body.timestamp) : null;
+			const answer = !match && draftKey ? await findDraftAnswer(draftKey, text, body.timestamp, replyTarget) : null;
 			const command = answer ? "lapor" : match?.command;
 			const key = command && originalId ? `whatsapp:commands:${originalId}` : null;
 			const token = crypto.randomUUID();
