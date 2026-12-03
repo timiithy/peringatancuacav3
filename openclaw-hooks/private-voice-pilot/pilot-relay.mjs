@@ -124,7 +124,11 @@ export function createPilotHandler({ legacy, getConfig, fetchImpl = fetch, logge
     if (!senders.includes(pilot)) return testGroup ? undefined : legacy(event);
     const replyChat = chat.id ?? pilot;
 
-    const original = typeof ctx.content === 'string' ? ctx.content : '';
+    const mentionRequired = testGroup && !voice && config.requireGroupTextMention === true;
+    if (mentionRequired && (audioCaption || meta.samudraBotMentioned !== true)) return;
+
+    const content = typeof ctx.content === 'string' ? ctx.content : '';
+    const original = mentionRequired ? content.replace(/@\+?\d+(?![\p{L}\p{N}_])/gu, '').trim() : content;
     if (!original.trim() || (voice && !submissionMode)) return;
     const clean = voice ? '' : original.normalize('NFKC').replace(/@\d+\s*/g, '').trim();
     // Keep explicit typed captions eligible without claiming ordinary audio placeholders.

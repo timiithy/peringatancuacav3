@@ -3,6 +3,7 @@
 
 import argparse
 import fcntl
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,12 @@ PREVIOUS_MODULES = {
     "pilot-relay.mjs": "ccdf833e9dbc54106a43d7ce97e11161cc4a133fec153f8a28d1f0c1b97b62be",
     "voice-adapter.mjs": "6e0579105063cfd8a12510ec1ce7a2689830c191682aab3fba93efe43824e0e1",
 }
+GROUP_MODULES = {
+    "pilot-relay.mjs": "0167b4dd45cddba4be260723f130f82e89d5deb655e6fcf0706b51da7083da4c",
+    "voice-adapter.mjs": "5a0f1e196b5cef3c221c51b3913cd3348b87db840e22de2aa6b852f22b7e3dbe",
+}
+RECEIVER_RELATIVE = Path("extensions/whatsapp/dist/monitor-CmK0ER1u.js")
+RECEIVER = staging["STATE"] / RECEIVER_RELATIVE
 
 
 def phone(value):
@@ -89,8 +96,8 @@ def wait_for_hook(gateway_id):
     raise RuntimeError("OpenClaw did not become ready with both reporting hooks.")
 
 
-def enable(group_id):
-    gateway_id, raw_relay, relay = staging["gateway_config"](PREVIOUS_MODULES)
+def enable(group_id, require_text_mention=False):
+    gateway_id, raw_relay, relay = staging["gateway_config"](PREVIOUS_MODULES, GROUP_MODULES)
     token = relay.get("backendToken")
     tester = phone(relay.get("pilotPhone"))
     if relay["backendUrl"] != staging["TARGET_URL"] or not token or not tester:
@@ -107,10 +114,25 @@ def enable(group_id):
     next_config = {
         HOOK / name: (MODULES / name).read_bytes() for name in PREVIOUS_MODULES
     }
+    mention_enabled = require_text_mention or relay.get("requireGroupTextMention") is True
+    if mention_enabled:
+        if RECEIVER.is_symlink() or not RECEIVER.is_file():
+            raise ValueError("The reviewed WhatsApp receiver file is unavailable.")
+        mentions = runpy.run_path(str(STAGING / "whatsapp-mentions.py"))
+        raw_receiver = RECEIVER.read_bytes()
+        mentions["verify_receiver_dependencies"](RECEIVER.parent, raw_receiver)
+        receiver_hash = relay.get("mentionReceiverOriginalSha256") or sha256(raw_receiver).hexdigest()
+        receiver = mentions["patch_receiver"](raw_receiver, group_id, receiver_hash)
+        run("docker", "exec", "-i", gateway_id, "node", "--input-type=module", "--check", input_text=receiver.decode())
+        next_config[RECEIVER] = receiver
     if config != original:
         next_config[GATEWAY_CONFIG] = (json.dumps(config, indent=2) + "\n").encode()
-    if relay.get("testGroupId") != group_id:
-        next_config[CONFIG] = (json.dumps({**relay, "testGroupId": group_id}, indent=2) + "\n").encode()
+    updated_relay = {**relay, "testGroupId": group_id}
+    if mention_enabled:
+        updated_relay["requireGroupTextMention"] = True
+        updated_relay["mentionReceiverOriginalSha256"] = receiver_hash
+    if updated_relay != relay:
+        next_config[CONFIG] = (json.dumps(updated_relay, indent=2) + "\n").encode()
     changes = {}
     for path, content in next_config.items():
         if path.is_symlink():
@@ -140,6 +162,13 @@ def enable(group_id):
                 raise ValueError("The gateway came back with a different group setting.")
             verify_mounted_config(gateway_id, loaded)
             verify_gateway(gateway_id, token)
+            if mention_enabled:
+                deployed_hash = run("docker", "exec", gateway_id, "node", "-e",
+                                    "const fs=require('node:fs'); const crypto=require('node:crypto');"
+                                    "console.log(crypto.createHash('sha256').update(fs.readFileSync(process.argv[1])).digest('hex'));",
+                                    str(Path("/home/node/.openclaw") / RECEIVER_RELATIVE)).strip()
+                if deployed_hash != sha256(receiver).hexdigest():
+                    raise ValueError("The running gateway does not see the verified mention receiver.")
         except BaseException:
             if inspect(gateway_id)["State"]["Running"]:
                 run("docker", "stop", gateway_id)
@@ -149,11 +178,14 @@ def enable(group_id):
             print("Restored the previous gateway settings.", flush=True)
             raise
     print(f"PRIVATE WHATSAPP TEST GROUP READY {group_id}")
+    if mention_enabled:
+        print("NATIVE BOT TAG REQUIRED FOR GROUP TEXT")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("group_id", help="Exact WhatsApp group ID ending in @g.us")
+    parser.add_argument("--require-text-mention", action="store_true", help="Require a native bot tag on group text")
     args = parser.parse_args()
     if os.geteuid() != 0 or STAGING != Path("/root/samudra-id-staging/deploy/staging"):
         raise ValueError("Run as root from the Samudra staging checkout on the VPS.")
@@ -165,7 +197,7 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError("Another private WhatsApp configuration is in progress.") from None
-        enable(args.group_id)
+        enable(args.group_id, args.require_text_mention)
 
 
 if __name__ == "__main__":

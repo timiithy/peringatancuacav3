@@ -62,7 +62,7 @@ const token = require('node:fs').readFileSync(0, 'utf8').trim();
 
 
 def run(*args, input_text=None):
-    result = subprocess.run(args, cwd=STAGING, input=input_text, text=True, capture_output=True)
+    result = subprocess.run(args, cwd=STAGING, input=input_text, encoding="utf-8", capture_output=True)
     if result.returncode:
         raise RuntimeError(f"{' '.join(args[:2])} failed while connecting staging.")
     return result.stdout
@@ -111,7 +111,7 @@ def save_private(path, content, owner=None):
         temporary.unlink(missing_ok=True)
 
 
-def gateway_config(previous_modules=None):
+def gateway_config(*previous_modules):
     gateway = inspect(GATEWAY)
     labels = gateway["Config"]["Labels"]
     if (labels.get("com.docker.compose.project") != "openclaw"
@@ -126,7 +126,7 @@ def gateway_config(previous_modules=None):
     names = ("pilot-relay.mjs", "voice-adapter.mjs")
     installed = {name: digest(HOOK / name) for name in names}
     expected = {name: digest(MODULES / name) for name in names}
-    if installed != expected and installed != previous_modules:
+    if installed not in (expected, *previous_modules):
         raise ValueError("The installed relay modules differ from the reviewed versions.")
     if CONFIG.is_symlink() or not CONFIG.is_file():
         raise ValueError("The private relay config is not a regular file.")

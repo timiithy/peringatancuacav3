@@ -135,9 +135,34 @@ test('sends group text reports and plain follow-ups to staging under the real se
   assert.deepEqual(sent.map(({ body }) => body.args.target), [testGroup, testGroup]);
 });
 
+test('mention-only group text requires the native bot tag and strips it from the report or answer', async (t) => {
+  const { handler, requests, config } = fixture(t);
+  config.testGroupId = testGroup;
+  config.requireGroupTextMention = true;
+  const message = { content: '@+628678901234 !lapor ombak besar', mediaType: undefined };
+  await handler(groupEvent('received', 'literal-tag', message));
+  await handler(groupEvent('received', 'tagged-someone-else', {
+    ...message, metadata: { senderId: sender, samudraBotMentioned: false },
+  }));
+  await handler(groupEvent('received', 'plain-answer', { ...message, content: 'Pantai Samas' }));
+  assert.deepEqual(requests, []);
+
+  for (const [messageId, content] of [['native-tag', message.content], ['tagged-answer', '@12987654321 Pantai Samas']]) {
+    await handler(groupEvent('received', messageId, { ...message, content,
+      metadata: { senderId: sender, samudraBotMentioned: true },
+    }));
+  }
+  const forwarded = requests.filter(({ pathname }) => pathname === '/api/openclaw/webhook');
+  assert.deepEqual(forwarded.map(({ body }) => body.text), ['!lapor ombak besar', 'Pantai Samas']);
+
+  await handler(event('received', 'private-no-tag', { content: '!lapor ombak besar di Pantai Samas', mediaType: undefined }));
+  assert.equal(requests.filter(({ pathname }) => pathname === '/api/openclaw/webhook').at(-1).body.chatId, sender);
+});
+
 test('pairs a group voice transcript with its original group, sender, and timestamp', async (t) => {
   const { handler, requests, config } = fixture(t);
   config.testGroupId = testGroup;
+  config.requireGroupTextMention = true;
   const transcript = 'Lapor ombak besar di Pantai Samas';
   await handler(groupEvent('received', 'group-audio'));
   await handler(groupEvent('transcribed', 'group-audio', { transcript }, otherGroup));
@@ -149,6 +174,20 @@ test('pairs a group voice transcript with its original group, sender, and timest
   assert.deepEqual(requests[1].body, { direction: 'incoming', from: sender, senderId: sender, chatId: testGroup,
     text: transcript, messageId: 'group-audio', timestamp: originalTimestamp, inputSource: 'voice', replyMode: 'inline' });
   assert.equal(requests[2].body.args.target, testGroup);
+});
+
+test('a tagged group audio caption does not claim the voice report before transcription', async (t) => {
+  const { handler, requests, config } = fixture(t);
+  config.testGroupId = testGroup;
+  config.requireGroupTextMention = true;
+  await handler(groupEvent('received', 'group-caption', {
+    content: '@628678901234 !lapor ombak besar di Pantai Samas',
+    metadata: { senderId: sender, samudraBotMentioned: true },
+  }));
+  assert.deepEqual(requests, []);
+  await handler(groupEvent('transcribed', 'group-caption', { transcript: 'Lapor petir di Pantai Samas.' }));
+  assert.equal(requests[1].body.inputSource, 'voice');
+  assert.equal(requests[1].body.text, 'Lapor petir di Pantai Samas.');
 });
 
 test('keeps the pilot scoped to one group and tester when metadata is missing or conflicting', async (t) => {
