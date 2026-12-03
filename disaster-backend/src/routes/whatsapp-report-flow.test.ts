@@ -228,11 +228,11 @@ test("raw voice notes use the backend parser before SQLite submission", async ()
 		});
 		expect(await report("voice-draft-answer")).toBeUndefined();
 
-		const mixedText = "Lapor ombak besar dan airnya terlihat aneh di Pantai Depok.";
+		const mixedText = "Aku melihat ombak besar dan airnya terlihat aneh di Pantai Depok.";
 		const mixed = await incoming("voice-mixed", mixedText, timestamp);
 		expect(await mixed.json()).toMatchObject({ reply: expect.stringContaining("Ombak besar (Wn-4). Laporan masih tertunda.") });
 		expect(await report("voice-mixed")).toBeUndefined();
-		const mixedAnswer = await incoming("voice-mixed-answer", "Petir", timestamp + 200);
+		const mixedAnswer = await incoming("voice-mixed-answer", "Aku melihat petir", timestamp + 200);
 		expect(await mixedAnswer.json()).toMatchObject({ reply: expect.stringContaining("Laporan tercatat.") });
 		const resolved = await report("voice-mixed");
 		expect(JSON.parse(resolved!.naturalSigns).sort()).toEqual(["Wn-3", "Wn-4"]);

@@ -20,6 +20,41 @@ test("near commands can clarify grounded input without reading ordinary speech a
 	expect(matchWhatsAppCommand("Apakah kamu sudah lapor?", true)).toBeNull();
 });
 
+test.each([
+	"Lapor ombak besar di Pantai Depok",
+	"Melaporkan ombak besar di Pantai Depok",
+	"Aku melaporkan ombak besar di Pantai Depok",
+	"Aku ingin melaporkan ombak besar di Pantai Depok",
+	"Aku melihat ombak besar di Pantai Depok",
+	"Terlihat ombak besar di Pantai Depok",
+	"Di Pantai Depok, tampak ombak besar",
+	"Barusan saya lihat ombak besar di Pantai Depok",
+	"1 jam yang lalu aku lihat ombak besar di Pantai Depok",
+	"Ada ombak besar di Pantai Depok",
+	"Ombak besar di Pantai Depok",
+])("recognizes a report without a command prefix in text and voice: %s", (text) => {
+	for (const voice of [false, true]) {
+		const match = matchWhatsAppCommand(text, voice);
+		expect(match?.command).toBe("lapor");
+		expect(parseLaporCommand(match!.body)).toEqual({
+			ok: true, beachLocation: "pantai_depok", likCodes: ["Wn-4"],
+		});
+	}
+});
+
+test.each([
+	"Aku melihat temanku di Pantai Depok",
+	"Aku melihat video ombak besar di Pantai Depok",
+	"Apakah terlihat ombak besar di Pantai Depok?",
+	"Ada ombak besar di Pantai Depok?",
+	"Katanya ada ombak besar di Pantai Depok",
+	"Kalau ada ombak besar di Pantai Depok, jangan berenang",
+	"Ombak besar akan datang di Pantai Depok",
+	"Ombak besar diprediksi datang besok di Pantai Depok",
+])("skips conversation without a direct observation: %s", (text) => {
+	for (const voice of [false, true]) expect(matchWhatsAppCommand(text, voice)).toBeNull();
+});
+
 test("clarifies a near command when Whisper also changes the wave phrase and joins the location words", () => {
 	const transcript = "Lahor, omok besar dipantai sama sekarang.";
 	const result = matchWhatsAppCommand(transcript, true);
@@ -37,6 +72,7 @@ test.each([
 	["ombak besar, di Lampuuk sekarang ya.", 0],
 	["ombak besar di Lampuuk 1 jam yang lalu", 3_600_000],
 	["satu jam yang lalu, ombak besar di Lampuuk", 3_600_000],
+	["1 jam yang lalu aku lihat ombak besar di Lampuuk", 3_600_000],
 	["samas Wn-4, sejam yang lalu", 3_600_000],
 	["ombak besar di Lampuuk tadi sekitar 15 menit lalu", 900_000],
 	["ombak besar di Lampuuk empat puluh lima menit yang lalu", 2_700_000],

@@ -6,16 +6,27 @@ export const MAX_VOICE_TRANSCRIPT_LENGTH = 6000;
 export const MAX_NORMALIZED_VOICE_TRANSCRIPT_LENGTH = MAX_VOICE_TRANSCRIPT_LENGTH * 18;
 
 type Command = "lapor" | "peringatan";
+export type LaporDetails = { beachLocation: string | null; likCodes: string[]; clarifications: string[] };
 type CommandMatch = {
 	command: Command | "clarify";
 	body: string;
 	normalizedText: string;
+	conversationalReport?: LaporDetails;
 };
 
 const COMMANDS = ["lapor", "peringatan"] as const;
 const REPORT_INTENT_PREFIX = /^(?:(?:aku|saya|kami|kita)\s+)?(?:(?:mau|ingin|mohon|hendak|minta|izin|ijin)\s+)?/;
 const VOICE_WARNING = /^!?peringatan(?![\p{L}\p{N}_])/u;
 const TYPED_WARNING = /^!peringatan(?![\p{L}\p{N}_])/u;
+const OBSERVATION_CUE = /\b(?:melihat|lihat|menyaksikan|mengamati|mendengar|dengar|merasakan|terlihat|kelihatan|tampak|nampak|terdengar|kedengaran|terasa|terpantau|teramati|ada|terjadi)\b/;
+const OBSERVATION_LEAD = /^(?:(?:aku|saya|kami|kita|gue|gua|gw|tadi|barusan|kemarin|sekarang|baru|saja|sempat|sedang|lagi|langsung)\b\s*)*$/;
+const LOCATION_LEAD = /^(?:di|dekat|sekitar|pantai|bantai)\b/;
+const NON_OBSERVATION = /\?|\b(?:apakah|apa ada|ada yang (?:melihat|lihat)|jika|kalau|kalo|seandainya|misalnya|katanya|kabarnya|konon|prediksi|besok|nanti|akan|bakal)\b/;
+const SECONDHAND_OBSERVATION = /\b(?:melihat|lihat|mendengar|dengar|dari|lewat|melalui|dalam|di)\s+(?:(?:ada|sebuah)\s+)?(?:video|foto|rekaman|berita|kabar|unggahan|posting(?:an)?)\b/;
+
+export function isObservationStatement(text: string): boolean {
+	return !NON_OBSERVATION.test(text) && !SECONDHAND_OBSERVATION.test(text);
+}
 
 export function normalizeWhatsAppText(raw: string): string {
 	return raw.normalize("NFKC").toLowerCase().replace(/\r\n?/g, "\n")
@@ -47,6 +58,8 @@ export function matchWhatsAppCommand(raw: string, voice: boolean): CommandMatch 
 	if (report) return { command: "lapor", body: afterCommand(text, report[0].length), normalizedText };
 	const warning = text.match(voice ? VOICE_WARNING : TYPED_WARNING);
 	if (warning) return { command: "peringatan", body: afterCommand(text, warning[0].length), normalizedText };
+	const conversationalReport = parseConversationalObservation(text);
+	if (conversationalReport) return { command: "lapor", body: text, normalizedText, conversationalReport };
 
 	const candidate = text.replace(REPORT_INTENT_PREFIX, "");
 	const prefix = candidate.match(/^(!?)([\p{L}]{3,16})(?![\p{L}\p{N}_])/u);
@@ -83,6 +96,19 @@ const PARTIAL_AMOUNT = /\b(?:puluh|belas|(?:se)?ratus|(?:se)?ribu|(?:se)?juta)\s
 const AMOUNT_RANGE = new RegExp(String.raw`\b${AMOUNT_PATTERN}\s*(?:atau|sampai|hingga|[-–—])\s*$`, "i");
 const NEGATED_TIME = /\b(?:tidak|tak|bukan|belum|jangan|nggak|enggak|gak|tanpa)\s+(?:(?:untuk|waktu|sekitar|sampai)\s+)*$/i;
 const TIME_CLAUSE_BREAK = /[.!?;,\r\n]+|\b(?:tapi|tetapi|namun|melainkan|sedangkan)\b|\bdan\s+(?=(?:sekarang\s+)?(?:saya|aku|kami|kita)\b)/i;
+
+function parseConversationalObservation(text: string): LaporDetails | null {
+	if (!isObservationStatement(text)) return null;
+	const cue = OBSERVATION_CUE.exec(text);
+	const lead = cue && text.slice(0, cue.index).replace(RELATIVE_TIME, " ").replace(/,/g, " ").trim();
+	const opensWithCue = lead !== null && (OBSERVATION_LEAD.test(lead) || (LOCATION_LEAD.test(lead) && matchReportBeach(lead) !== null));
+	const beachLocation = matchReportBeach(text);
+	if (!opensWithCue && !beachLocation) return null;
+
+	const { startsWithSign, ...report } = parseLaporDetails(text, beachLocation);
+	if (!opensWithCue && !startsWithSign) return null;
+	return report.likCodes.length || (beachLocation && report.clarifications.length) ? report : null;
+}
 
 function hasReportObservation(clause: string): boolean {
 	return /\bwn-\d+\b/i.test(clause) || matchReportObservations(clause).codes.length > 0;
@@ -130,22 +156,22 @@ export type LaporResult =
 	| { ok: true; beachLocation: string; likCodes: string[] }
 	| { ok: false; missing: "location" | "signs"; clarification?: string };
 
-export function parseLaporDetails(text: string): { beachLocation: string | null; likCodes: string[]; clarifications: string[] } {
-	const beachLocation = matchReportBeach(text);
+export function parseLaporDetails(text: string, beachLocation = matchReportBeach(text)): LaporDetails & { startsWithSign: boolean } {
 	// Explicit codes are authoritative, so prose cannot add an unrelated sign.
 	const explicitCodes = [...text.normalize("NFKC").toLowerCase().matchAll(/\bwn-\d+\b/g)].map((match) => match[0]);
 	if (explicitCodes.length) {
 		const assessment = assessSignCodes(explicitCodes);
-		if (!assessment) return { beachLocation, likCodes: [], clarifications: [] };
+		if (!assessment) return { beachLocation, likCodes: [], clarifications: [], startsWithSign: false };
 		return {
 			beachLocation,
 			likCodes: [...assessment.rankedCodes, ...assessment.unrankedCodes],
 			clarifications: matchReportObservations(text, true).clarifications,
+			startsWithSign: false,
 		};
 	}
 
-	const { codes: likCodes, clarifications } = matchReportObservations(text);
-	return { beachLocation, likCodes, clarifications };
+	const { codes: likCodes, clarifications, startsWithSign } = matchReportObservations(text);
+	return { beachLocation, likCodes, clarifications, startsWithSign };
 }
 
 export function parseLaporCommand(text: string): LaporResult {

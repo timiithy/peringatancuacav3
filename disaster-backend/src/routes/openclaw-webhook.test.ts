@@ -248,10 +248,10 @@ test("T11 asks about a vague sign and records only the clarified observation", a
   });
 });
 
-test("T12 retains the clear sign through another vague answer, then submits both signs once", async () => {
+test("T12 retains the clear sign in a conversational group report and submits both signs once", async () => {
   const timestamp = Date.parse("2026-10-15T08:00:00+07:00");
   const chatId = "120363406080394106@g.us";
-  await incoming("!lapor ombak besar dan airnya terlihat aneh di Pantai Depok", { chatId, timestamp, messageId: "mixed-signs" });
+  await incoming("Aku melihat ombak besar dan airnya terlihat aneh di Pantai Depok", { chatId, timestamp, messageId: "mixed-signs" });
   expect(replies[0]).toContain("Ombak besar (Wn-4). Laporan masih tertunda.");
   expect(replies[0]).toContain("“air terlihat aneh”");
   expect(replies[0]).toContain("Jika membalas dengan teks di grup, tag bot.");
@@ -264,12 +264,28 @@ test("T12 retains the clear sign through another vague answer, then submits both
   expect(urls).toHaveLength(0);
 
   const answer = { chatId, timestamp: timestamp + 2000, messageId: "mixed-answer" };
-  await incoming("Ombaknya tinggi dan petir", answer);
-  await incoming("Ombaknya tinggi dan petir", answer);
+  await incoming("Aku melihat ombaknya tinggi dan petir", answer);
+  await incoming("Aku melihat ombaknya tinggi dan petir", answer);
   expect(urls).toHaveLength(1);
   expect(Object.fromEntries(urls[0]!.searchParams)).toMatchObject({
     beach_location: "pantai_depok", lik_codes: "Wn-4,Wn-3", message_id: "mixed-signs",
     created_at_client: String(timestamp), observed_at: String(timestamp),
+  });
+});
+
+test("a direct conversational report can ask for the missing beach", async () => {
+  await incoming("Terlihat ombak besar", { messageId: "conversational-draft" });
+  expect(replies[0]).toContain("Balas dengan nama pantainya saja.");
+  expect(urls).toHaveLength(0);
+
+  const question = await incoming("Apa benar di Pantai Depok?", { messageId: "conversational-question" });
+  expect(await question.json()).toMatchObject({ handled: false });
+  expect(urls).toHaveLength(0);
+
+  await incoming("Pantai Depok", { messageId: "conversational-beach" });
+  expect(urls).toHaveLength(1);
+  expect(Object.fromEntries(urls[0]!.searchParams)).toMatchObject({
+    beach_location: "pantai_depok", lik_codes: "Wn-4", message_id: "conversational-draft",
   });
 });
 

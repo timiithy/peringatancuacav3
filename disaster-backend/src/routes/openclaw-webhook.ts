@@ -12,9 +12,11 @@ import {
 	parsePeringatanCommand,
 	getMissingLocationMessage,
 	getMissingSignsMessage,
+	isObservationStatement,
 	matchWhatsAppCommand,
 	MAX_VOICE_TRANSCRIPT_LENGTH,
 	relativeObservationOffsetMs,
+	type LaporDetails,
 } from "../lib/whatsapp-commands";
 
 const route = new Hono();
@@ -99,6 +101,7 @@ async function findDraftAnswer(
 	if (initialTime !== undefined && answerTime !== undefined && answerTime < initialTime) return null;
 
 	const response = normalizeWhatsAppText(text);
+	if (!isObservationStatement(response)) return null;
 	const answer = parseLaporDetails(response);
 	// A location in a sign reply must agree with the location already recorded.
 	if (draft.beachLocation && answer.beachLocation && answer.beachLocation !== draft.beachLocation) return null;
@@ -178,8 +181,11 @@ function stableMessageId(event: OpenClawWebhookEvent, target: string, text: stri
 	return `fallback:${new Bun.CryptoHasher("sha256").update(JSON.stringify([target, sender, timestamp, text])).digest("hex")}`;
 }
 
-async function startLapor(input: ReportInput, chatId: string, sender: string | null, draftKey: string | null): Promise<string> {
-	const { beachLocation, likCodes, clarifications } = parseLaporDetails(input.text);
+async function startLapor(
+	input: ReportInput, chatId: string, sender: string | null, draftKey: string | null,
+	details: LaporDetails = parseLaporDetails(input.text),
+): Promise<string> {
+	const { beachLocation, likCodes, clarifications } = details;
 	const [clarification] = clarifications;
 	const needsSigns = !likCodes.length || Boolean(clarification);
 	const needsLocation = !beachLocation;
@@ -313,7 +319,8 @@ route.post("/openclaw/webhook", gatewayAuth, async (c) => {
 			const sender = normalizeWhatsAppSender(body.senderId === undefined ? from : body.senderId);
 			const draftKey = sender && originalId && text.length <= MAX_VOICE_TRANSCRIPT_LENGTH
 				? reportDraftKey(replyTarget, sender) : null;
-			const answer = !match && draftKey ? await findDraftAnswer(draftKey, text, body.timestamp, replyTarget) : null;
+			const canAnswerDraft = !match || (match.conversationalReport && !match.conversationalReport.beachLocation);
+			const answer = canAnswerDraft && draftKey ? await findDraftAnswer(draftKey, text, body.timestamp, replyTarget) : null;
 			const command = answer ? "lapor" : match?.command;
 			const key = command && originalId ? `whatsapp:commands:${originalId}` : null;
 			const token = crypto.randomUUID();
@@ -357,7 +364,7 @@ route.post("/openclaw/webhook", gatewayAuth, async (c) => {
 					reply = await startLapor({
 						text: match.body, messageId: originalId, timestamp: body.timestamp, observedAt: body.observedAt,
 						...(voice && { voice: { rawText: text, normalizedText: match.normalizedText } }),
-					}, replyTarget, sender, draftKey);
+					}, replyTarget, sender, draftKey, match.conversationalReport);
 				} else {
 					reply = match?.command === "peringatan" ? await handlePeringatan(match.body) : COMMAND_CLARIFICATION;
 				}

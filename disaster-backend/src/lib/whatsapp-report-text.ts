@@ -364,15 +364,17 @@ function unclearObservation(tokens: string[], segment: Span, matched: Span[], ne
 	}
 }
 
-export function matchReportObservations(text: string, explicitCodes = false): { codes: SignCode[]; clarifications: string[] } {
+export function matchReportObservations(text: string, explicitCodes = false) {
 	const clauses = reportBody(text).replace(/\b(di|ke|dari)(pantai|bantai)\b/g, "$1 $2")
 		.replace(/\bawn\b/g, "awan").replace(/\bglp\b/g, "gelap").replace(SIGN_NOUNS, "$1")
 		.split(/[.!?;,\r\n]+|\b(?:tapi|tetapi|namun|melainkan|sedangkan)\b/);
 	const codes = new Set<SignCode>();
 	const clarifications: string[] = [];
-	for (const clause of clauses) {
+	let startsWithSign = false;
+	for (const [index, clause] of clauses.entries()) {
 		const tokens = words(clause);
 		const { positive, negated, ambiguous } = matchSignClause(tokens);
+		if (index === 0) startsWithSign = positive.some(({ start }) => start === 0);
 		for (const { code } of positive) codes.add(code);
 		const spans = [...positive, ...negated, ...ambiguous].sort((left, right) => left.start - right.start);
 		for (const segment of observationSegments(tokens, spans)) {
@@ -385,7 +387,7 @@ export function matchReportObservations(text: string, explicitCodes = false): { 
 			if (clarification) clarifications.push(clarification);
 		}
 	}
-	return { codes: [...codes], clarifications };
+	return { codes: [...codes], clarifications, startsWithSign };
 }
 
 export function getLikLabel(code: string): string {
