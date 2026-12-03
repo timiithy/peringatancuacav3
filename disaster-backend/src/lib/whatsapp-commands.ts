@@ -130,23 +130,28 @@ export type LaporResult =
 	| { ok: true; beachLocation: string; likCodes: string[] }
 	| { ok: false; missing: "location" | "signs"; clarification?: string };
 
-export function parseLaporDetails(text: string): { beachLocation: string | null; likCodes: string[]; clarification?: string } {
+export function parseLaporDetails(text: string): { beachLocation: string | null; likCodes: string[]; clarifications: string[] } {
 	const beachLocation = matchReportBeach(text);
 	// Explicit codes are authoritative, so prose cannot add an unrelated sign.
 	const explicitCodes = [...text.normalize("NFKC").toLowerCase().matchAll(/\bwn-\d+\b/g)].map((match) => match[0]);
 	if (explicitCodes.length) {
 		const assessment = assessSignCodes(explicitCodes);
-		return { beachLocation, likCodes: assessment ? [...assessment.rankedCodes, ...assessment.unrankedCodes] : [] };
+		if (!assessment) return { beachLocation, likCodes: [], clarifications: [] };
+		return {
+			beachLocation,
+			likCodes: [...assessment.rankedCodes, ...assessment.unrankedCodes],
+			clarifications: matchReportObservations(text, true).clarifications,
+		};
 	}
 
-	const { codes: likCodes, clarification } = matchReportObservations(text);
-	return { beachLocation, likCodes, ...(clarification && { clarification }) };
+	const { codes: likCodes, clarifications } = matchReportObservations(text);
+	return { beachLocation, likCodes, clarifications };
 }
 
 export function parseLaporCommand(text: string): LaporResult {
-	const { beachLocation, likCodes, clarification } = parseLaporDetails(text);
+	const { beachLocation, likCodes, clarifications: [clarification] } = parseLaporDetails(text);
 	if (!beachLocation) return { ok: false, missing: "location" };
-	if (!likCodes.length) return { ok: false, missing: "signs", ...(clarification && { clarification }) };
+	if (!likCodes.length || clarification) return { ok: false, missing: "signs", ...(clarification && { clarification }) };
 	return { ok: true, beachLocation, likCodes };
 }
 

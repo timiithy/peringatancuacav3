@@ -18,7 +18,7 @@ mock.module("../lib/redis", () => ({ redis: {
     if (options?.EX !== undefined) redisExpiries.set(key, redisNow + options.EX);
     return "OK";
   },
-  eval: async (_script: string, { keys, arguments: [token, , mode, reply, , , outcome, stored] }: {
+  eval: async (_script: string, { keys, arguments: [token, , mode, reply, , , outcome, stored, nextDraft] }: {
     keys: [string, string, string?, string?]; arguments: string[];
   }) => {
     if (keys.length === 3) {
@@ -32,7 +32,10 @@ mock.module("../lib/redis", () => ({ redis: {
     if (mode === "queue") replies.push(reply!);
     const [, , draftKey, lockKey] = keys;
     if (draftKey && lockKey && redisValues.get(lockKey) === token) {
-      if (outcome === "complete" && redisValues.get(draftKey) === stored) redisValues.delete(draftKey);
+      if (redisValues.get(draftKey) === stored) {
+        if (outcome === "complete") redisValues.delete(draftKey);
+        if (outcome === "clarify") redisValues.set(draftKey, nextDraft!);
+      }
       redisValues.delete(lockKey);
     }
     redisValues.set(keys[0], "done");
@@ -228,6 +231,41 @@ test.each([
   expect(Object.fromEntries(urls[0]!.searchParams)).toMatchObject({
     beach_location: "pantai_samas", lik_codes: "Wn-4", message_id: "draft-1",
     created_at_client: String(timestamp), observed_at: String(timestamp - offset),
+  });
+});
+
+test("T11 asks about a vague sign and records only the clarified observation", async () => {
+  await incoming("!lapor langitnya aneh di Pantai Depok", { messageId: "vague-sky" });
+  expect(replies[0]).toContain("Bisa jelaskan apa yang terlihat pada bagian “langit aneh”?");
+  expect(replies[0]).toContain("Balas dengan tanda alam yang terlihat saja.");
+  expect(urls).toHaveLength(0);
+
+  await incoming("Langit mendung", { messageId: "sky-answer" });
+  expect(urls).toHaveLength(1);
+  expect(Object.fromEntries(urls[0]!.searchParams)).toMatchObject({
+    beach_location: "pantai_depok", lik_codes: "Wn-8", message_id: "vague-sky",
+  });
+});
+
+test("T12 retains the clear sign through another vague answer, then submits both signs once", async () => {
+  const timestamp = Date.parse("2026-10-15T08:00:00+07:00");
+  await incoming("!lapor ombak besar dan airnya terlihat aneh di Pantai Depok", { timestamp, messageId: "mixed-signs" });
+  expect(replies[0]).toContain("Ombak besar (Wn-4). Laporan masih tertunda.");
+  expect(replies[0]).toContain("“air terlihat aneh”");
+  expect(urls).toHaveLength(0);
+
+  await incoming("Airnya masih aneh", { timestamp: timestamp + 1000, messageId: "still-vague" });
+  expect(replies[1]).toContain("Ombak besar (Wn-4). Laporan masih tertunda.");
+  expect(replies[1]).toContain("“air masih aneh”");
+  expect(urls).toHaveLength(0);
+
+  const answer = { timestamp: timestamp + 2000, messageId: "mixed-answer" };
+  await incoming("Ombaknya tinggi dan petir", answer);
+  await incoming("Ombaknya tinggi dan petir", answer);
+  expect(urls).toHaveLength(1);
+  expect(Object.fromEntries(urls[0]!.searchParams)).toMatchObject({
+    beach_location: "pantai_depok", lik_codes: "Wn-4,Wn-3", message_id: "mixed-signs",
+    created_at_client: String(timestamp), observed_at: String(timestamp),
   });
 });
 

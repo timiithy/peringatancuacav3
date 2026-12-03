@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { matchWhatsAppCommand, parseLaporCommand, parsePeringatanCommand, relativeObservationOffsetMs } from "./whatsapp-commands";
+import { matchWhatsAppCommand, parseLaporCommand, parseLaporDetails, parsePeringatanCommand, relativeObservationOffsetMs } from "./whatsapp-commands";
 
 test("normalizes a spoken command before classifying it and preserves clause boundaries", () => {
 	expect(matchWhatsAppCommand(" Ｈａｌｏ,   ＬＡＰＯＲ？ Tidak ada ombak besar.\r\nPetir di Lampuuk sekarang.", true)).toEqual({
@@ -26,7 +26,7 @@ test("clarifies a near command when Whisper also changes the wave phrase and joi
 	expect(result?.command).toBe("clarify");
 	expect(parseLaporCommand(result!.body)).toEqual({ ok: true, beachLocation: "pantai_samas", likCodes: ["Wn-4"] });
 	expect(matchWhatsAppCommand("Lahor, tidak ada omok besar dipantai sama sekarang.", true)).toBeNull();
-	expect(parseLaporCommand("!lapor omok dipantai sama sekarang.")).toEqual({ ok: false, missing: "signs" });
+	expect(parseLaporCommand("!lapor omok dipantai sama sekarang.")).toMatchObject({ ok: false, missing: "signs" });
 });
 
 test.each([
@@ -174,7 +174,6 @@ test.each([
 
 test.each([
 	"amin bilang awal minggu",
-	"gelombang, awan, angin",
 	"tidak ada ombak besar dan angin kencang",
 	"tidak ada suara gemuruh keras",
 	"bintang tidak dekat bulan; kecoa tidak terbang; paus tidak muncul ke permukaan",
@@ -228,6 +227,15 @@ test.each(["hujan deras", "angin kencang", "air laut naik", "angin puting beliun
 	"requests clarification before recording %s even with another recognized sign", (phrase) => {
 		expect(parseLaporCommand(`!lapor Samas ombak besar dan ${phrase}`)).toMatchObject({
 			ok: false, missing: "signs", clarification: expect.any(String),
+		});
+	},
+);
+
+test.each(["langitnya aneh", "airnya terlihat aneh", "gelombang, awan, angin", "bunyi aneh", "bulan terlihat berbeda", "kecoanya aneh"])(
+	"retains a clear sign while asking about %s",
+	(description) => {
+		expect(parseLaporDetails(`ombak besar dan ${description} di Pantai Depok`)).toMatchObject({
+			beachLocation: "pantai_depok", likCodes: ["Wn-4"], clarifications: expect.arrayContaining([expect.any(String)]),
 		});
 	},
 );

@@ -60,13 +60,22 @@ type ReportDraft = {
 	input: ReportInput;
 	beachLocation: string | null;
 	likCodes: string[];
+	clarifications?: string[];
 };
 type DraftAnswer = {
 	key: string;
 	stored: string;
-	input: ReportInput;
-	details: ReportDetails;
-};
+} & (
+	| { kind: "submit"; input: ReportInput; details: ReportDetails }
+	| { kind: "clarify"; draft: ReportDraft; reply: string }
+);
+
+function askForSigns(likCodes: string[], question: string): string {
+	const retained = likCodes.length
+		? `Tanda yang dipahami — ${formatObservationList(likCodes)}. Laporan masih tertunda.\n`
+		: "";
+	return `${retained}${question} Balas dengan tanda alam yang terlihat saja.`;
+}
 
 function reportDraftKey(chatId: string, sender: string): string {
 	const conversation = normalizeWhatsAppSender(chatId) ?? chatId;
@@ -87,13 +96,26 @@ async function findDraftAnswer(key: string, text: string, timestamp: OpenClawWeb
 	// A location in a sign reply must agree with the location already recorded.
 	if (draft.beachLocation && answer.beachLocation && answer.beachLocation !== draft.beachLocation) return null;
 	const beachLocation = draft.beachLocation ?? answer.beachLocation;
-	const likCodes = draft.beachLocation ? answer.likCodes : draft.likCodes;
-	if (!beachLocation || !likCodes.length) return null;
+	if (!beachLocation) return null;
 
-	// A time in a location-only report describes the signs supplied by the reply.
+	const likCodes = draft.beachLocation ? [...new Set([...draft.likCodes, ...answer.likCodes])] : draft.likCodes;
+	if (draft.beachLocation) {
+		if (!answer.likCodes.length && !answer.clarifications.length) return null;
+		const clarifications = [...answer.clarifications, ...(draft.clarifications ?? []).slice(1)];
+		if (clarifications[0]) {
+			return {
+				kind: "clarify", key, stored,
+				draft: { ...draft, likCodes, clarifications },
+				reply: askForSigns(likCodes, clarifications[0]),
+			};
+		}
+	}
+	if (!likCodes.length) return null;
+
+	// The signs in the follow-up still use the original report's time.
 	const original = draft.beachLocation ? `${likCodes.join(" ")} ${draft.input.text}` : draft.input.text;
 	return {
-		key, stored, details: { beachLocation, likCodes },
+		kind: "submit", key, stored, details: { beachLocation, likCodes },
 		input: { ...draft.input, text: `${original}\n${response}` },
 	};
 }
@@ -116,17 +138,19 @@ function quoteReply(text: string, reply: string): string {
 }
 
 async function finishCommand(
-	key: string, token: string, target: string, reply: string, inline: boolean, answer: DraftAnswer | null, submitted: boolean,
+	key: string, token: string, target: string, reply: string, inline: boolean, answer: DraftAnswer | null, succeeded: boolean,
 ): Promise<boolean> {
-	// Complete the draft and enqueue the legacy reply while the command lock is held.
+	const nextDraft = succeeded && answer?.kind === "clarify" ? JSON.stringify(answer.draft) : "";
+	// Update the draft and enqueue the legacy reply while the command lock is held.
 	const completed = await redis.eval(`
 		if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
 		if ARGV[3] == 'queue' then
 			redis.call('XADD', KEYS[2], '*', 'text', ARGV[4], 'target', ARGV[5], 'timestamp', ARGV[6], 'type', 'reply')
 		end
 		if #KEYS == 4 and redis.call('GET', KEYS[4]) == ARGV[1] then
-			if ARGV[7] == 'complete' and redis.call('GET', KEYS[3]) == ARGV[8] then
-				redis.call('DEL', KEYS[3])
+			if redis.call('GET', KEYS[3]) == ARGV[8] then
+				if ARGV[7] == 'complete' then redis.call('DEL', KEYS[3])
+				elseif ARGV[7] == 'clarify' then redis.call('SET', KEYS[3], ARGV[9], 'KEEPTTL') end
 			end
 			redis.call('DEL', KEYS[4])
 		end
@@ -134,7 +158,7 @@ async function finishCommand(
 		return 1`, {
 		keys: [key, OPENCLAW_OUTBOUND_STREAM, ...(answer ? [answer.key, answer.key + ":answer"] : [])],
 		arguments: [token, String(COMMAND_RECEIPT_SECONDS), inline ? "inline" : "queue", reply, target, String(Date.now()),
-			submitted ? "complete" : "retry", answer?.stored ?? ""],
+			nextDraft ? "clarify" : succeeded ? "complete" : "retry", answer?.stored ?? "", nextDraft],
 	});
 	return completed === 1;
 }
@@ -148,18 +172,20 @@ function stableMessageId(event: OpenClawWebhookEvent, target: string, text: stri
 }
 
 async function startLapor(input: ReportInput, chatId: string, sender: string | null, draftKey: string | null): Promise<string> {
-	const { beachLocation, likCodes, clarification } = parseLaporDetails(input.text);
-	if (beachLocation && likCodes.length) {
+	const { beachLocation, likCodes, clarifications } = parseLaporDetails(input.text);
+	const [clarification] = clarifications;
+	const needsSigns = !likCodes.length || Boolean(clarification);
+	const needsLocation = !beachLocation;
+	if (beachLocation && !needsSigns) {
 		if (draftKey) await redis.del(draftKey);
 		return submitLapor({ beachLocation, likCodes }, input, chatId, sender);
 	}
 
 	const question = beachLocation ? clarification ?? getMissingSignsMessage() : getMissingLocationMessage();
-	if (draftKey && input.messageId && Boolean(beachLocation) !== Boolean(likCodes.length)) {
-		const draft: ReportDraft = { input, beachLocation, likCodes };
+	if (draftKey && input.messageId && needsLocation !== needsSigns) {
+		const draft: ReportDraft = { input, beachLocation, likCodes, clarifications };
 		await redis.set(draftKey, JSON.stringify(draft), { EX: DRAFT_TTL_SECONDS });
-		const detail = beachLocation ? "tanda alam yang terlihat" : "nama pantainya";
-		return `${question} Balas dengan ${detail} saja.`;
+		return beachLocation ? askForSigns(likCodes, question) : `${question} Balas dengan nama pantainya saja.`;
 	}
 
 	if (draftKey) await redis.del(draftKey);
@@ -316,7 +342,9 @@ route.post("/openclaw/webhook", gatewayAuth, async (c) => {
 			let reply: string;
 			try {
 				await logIncoming();
-				if (answer) {
+				if (answer?.kind === "clarify") {
+					reply = answer.reply;
+				} else if (answer?.kind === "submit") {
 					reply = await submitLapor(answer.details, answer.input, replyTarget, sender);
 				} else if (match?.command === "lapor") {
 					reply = await startLapor({

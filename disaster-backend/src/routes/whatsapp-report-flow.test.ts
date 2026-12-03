@@ -18,7 +18,7 @@ mock.module("../lib/redis", () => ({ redis: {
 		return "OK";
 	},
 	del: async (key: string) => Number(values.delete(key) || sets.delete(key)),
-	eval: async (_script: string, { keys, arguments: [token, , mode, , , , outcome, stored] }: {
+	eval: async (_script: string, { keys, arguments: [token, , mode, , , , outcome, stored, nextDraft] }: {
 		keys: [string, string?, string?, string?]; arguments: string[];
 	}) => {
 		const [key, replyStream, draftKey, draftLock] = keys;
@@ -31,7 +31,10 @@ mock.module("../lib/redis", () => ({ redis: {
 		if (values.get(key) !== token) return 0;
 		if (keys.length === 1) return Number(values.delete(key));
 		if (draftKey && draftLock && values.get(draftLock) === token) {
-			if (outcome === "complete" && values.get(draftKey) === stored) values.delete(draftKey);
+			if (values.get(draftKey) === stored) {
+				if (outcome === "complete") values.delete(draftKey);
+				if (outcome === "clarify") values.set(draftKey, nextDraft!);
+			}
 			values.delete(draftLock);
 		}
 		values.set(key, "done");
@@ -224,6 +227,20 @@ test("raw voice notes use the backend parser before SQLite submission", async ()
 			voice: { rawText: draftText, normalizedText: "lapor wn-17" },
 		});
 		expect(await report("voice-draft-answer")).toBeUndefined();
+
+		const mixedText = "Lapor ombak besar dan airnya terlihat aneh di Pantai Depok.";
+		const mixed = await incoming("voice-mixed", mixedText, timestamp);
+		expect(await mixed.json()).toMatchObject({ reply: expect.stringContaining("Ombak besar (Wn-4). Laporan masih tertunda.") });
+		expect(await report("voice-mixed")).toBeUndefined();
+		const mixedAnswer = await incoming("voice-mixed-answer", "Petir", timestamp + 200);
+		expect(await mixedAnswer.json()).toMatchObject({ reply: expect.stringContaining("Laporan tercatat.") });
+		const resolved = await report("voice-mixed");
+		expect(JSON.parse(resolved!.naturalSigns).sort()).toEqual(["Wn-3", "Wn-4"]);
+		expect(JSON.parse(resolved!.rawBody!)).toMatchObject({
+			timing: { observedAt: timestamp, createdAtClient: timestamp },
+			voice: { rawText: mixedText },
+		});
+		expect(await report("voice-mixed-answer")).toBeUndefined();
 	} finally {
 		globalThis.fetch = originalFetch;
 		OPENCLAW_BROADCAST_GROUPS.push(...broadcastGroups);
