@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import stat
 import subprocess
 import tempfile
 
@@ -100,6 +101,7 @@ def save_private(path, content, owner=None):
             os.fsync(temp.fileno())
             if owner is not None:
                 os.fchown(temp.fileno(), owner.st_uid, owner.st_gid)
+                os.fchmod(temp.fileno(), stat.S_IMODE(owner.st_mode))
         except BaseException:
             temporary.unlink(missing_ok=True)
             raise
@@ -109,7 +111,7 @@ def save_private(path, content, owner=None):
         temporary.unlink(missing_ok=True)
 
 
-def gateway_config():
+def gateway_config(previous_modules=None):
     gateway = inspect(GATEWAY)
     labels = gateway["Config"]["Labels"]
     if (labels.get("com.docker.compose.project") != "openclaw"
@@ -121,9 +123,11 @@ def gateway_config():
         raise ValueError("The gateway uses a different OpenClaw state mount.")
     if digest(HOOK / "handler.ts") != HANDLER_SHA:
         raise ValueError("The gateway does not use the reviewed private relay handler.")
-    for name in ("pilot-relay.mjs", "voice-adapter.mjs"):
-        if digest(HOOK / name) != digest(MODULES / name):
-            raise ValueError(f"The installed {name} differs from this staging checkout.")
+    names = ("pilot-relay.mjs", "voice-adapter.mjs")
+    installed = {name: digest(HOOK / name) for name in names}
+    expected = {name: digest(MODULES / name) for name in names}
+    if installed != expected and installed != previous_modules:
+        raise ValueError("The installed relay modules differ from the reviewed versions.")
     if CONFIG.is_symlink() or not CONFIG.is_file():
         raise ValueError("The private relay config is not a regular file.")
     raw = CONFIG.read_bytes()

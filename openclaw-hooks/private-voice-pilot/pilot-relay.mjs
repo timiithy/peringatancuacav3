@@ -4,10 +4,34 @@ import { createHash, randomUUID } from 'node:crypto';
 
 export function personalId(value) {
   if (typeof value !== 'string') return null;
-  const text = value.trim().toLowerCase();
+  const text = value.trim().toLowerCase().replace(/^whatsapp:/, '');
   if (/^\+?[1-9]\d{6,19}$/.test(text)) return text.replace(/^\+/, '') + '@s.whatsapp.net';
   const match = text.match(/^(\d{7,20})(?::\d+)?@(s\.whatsapp\.net|c\.us|lid)$/);
   return match ? `${match[1]}@${match[2] === 'c.us' ? 's.whatsapp.net' : match[2]}` : null;
+}
+
+export function groupId(value) {
+  if (typeof value !== 'string') return null;
+  const text = value.trim().toLowerCase().replace(/^whatsapp:/, '');
+  return /^\d{5,30}(?:-\d{5,20})?@g\.us$/.test(text) ? text : null;
+}
+
+export function groupChat(event) {
+  const context = event.context ?? {};
+  const meta = context.metadata ?? {};
+  const session = typeof event.sessionKey === 'string' ? event.sessionKey : '';
+  const sessionGroup = session.split(':group:')[1];
+  const addresses = [context.groupId, context.conversationId, context.chatId, context.from, meta.groupId, meta.chatId, sessionGroup];
+  const ids = [...new Set(addresses.map(groupId).filter(Boolean))];
+  const isGroup = context.isGroup === true || meta.isGroup === true || event.isGroup === true
+    || Boolean(context.groupId || meta.groupId || session.includes(':group:'))
+    || addresses.some(value => typeof value === 'string' && /@g\.us|:group:/i.test(value));
+  return { isGroup, ids, id: ids.length === 1 ? ids[0] : null };
+}
+
+export function relayMessageKey(pilot, identity, group) {
+  const scope = group ? [group, pilot, identity] : [pilot, identity];
+  return createHash('sha256').update(JSON.stringify(scope)).digest('hex');
 }
 
 export function receiptId(body) {
@@ -78,7 +102,10 @@ export function createPilotHandler({ legacy, getConfig, fetchImpl = fetch, logge
     let config;
     try { config = getConfig(); }
     catch { logger.error('[staging-pilot] configuration unavailable; forwarding paused'); return; }
-    if (config.enabled !== true) return legacy(event);
+    const chat = groupChat(event);
+    const selectedGroup = groupId(config.testGroupId);
+    const testGroup = selectedGroup !== null && chat.ids.includes(selectedGroup);
+    if (config.enabled !== true) return testGroup ? undefined : legacy(event);
     const submissionMode = config.readOnlyPilot === false && config.stagingSubmissionPilot === true
       && config.requireDeliveryIsolation === true;
     if ((config.readOnlyPilot !== true && !submissionMode) || !personalId(config.pilotPhone)) {
@@ -88,14 +115,14 @@ export function createPilotHandler({ legacy, getConfig, fetchImpl = fetch, logge
     const meta = ctx.metadata || {};
     if (event.type !== 'message' || event.action !== 'received'
         || !String(ctx.channelId || '').toLowerCase().includes('whatsapp')
-        || (ctx.accountId && ctx.accountId !== 'default')) return legacy(event);
-    const identifiers = [ctx.conversationId, ctx.chatId, event.sessionKey, meta.chatId];
-    if (identifiers.some(value => typeof value === 'string' && (value.includes('@g.us') || value.includes(':group:')))
-        || ctx.isGroup === true || meta.isGroup === true) return legacy(event);
+        || (ctx.accountId && ctx.accountId !== 'default')) return testGroup ? undefined : legacy(event);
+    if (chat.isGroup && !testGroup) return legacy(event);
+    if (testGroup && (!submissionMode || chat.id !== selectedGroup)) return;
     if (meta.fromMe === true || ctx.fromMe === true) return;
     const senders = [meta.senderE164, meta.senderId, ctx.senderId, ctx.from].map(personalId).filter(Boolean);
     const pilot = personalId(config.pilotPhone);
-    if (!senders.includes(pilot)) return legacy(event);
+    if (!senders.includes(pilot)) return testGroup ? undefined : legacy(event);
+    const replyChat = chat.id ?? pilot;
 
     const original = typeof ctx.content === 'string' ? ctx.content : '';
     if (!original.trim() || (voice && !submissionMode)) return;
@@ -108,7 +135,7 @@ export function createPilotHandler({ legacy, getConfig, fetchImpl = fetch, logge
     const identity = typeof originalId === 'string' && originalId.trim()
       ? originalId : timestampIdentity(timestamp) ? JSON.stringify([timestamp, original]) : null;
     if (!identity) { logger.error('[staging-pilot] message identity unavailable; no forwarding'); return; }
-    const key = createHash('sha256').update(JSON.stringify([pilot, identity])).digest('hex');
+    const key = relayMessageKey(pilot, identity, chat.id);
     const fullReport = typedCommand === 'lapor' && !/^!lapor\s*$/i.test(clean);
     let command = typedCommand ?? null;
     let submissionRequested = false;
@@ -137,7 +164,7 @@ export function createPilotHandler({ legacy, getConfig, fetchImpl = fetch, logge
           const response = await fetchImpl(config.backendUrl, {
             method: 'POST',
             headers: { 'content-type': 'application/json', authorization: `Bearer ${config.backendToken}` },
-            body: JSON.stringify({ direction: 'incoming', from: pilot, senderId: pilot, chatId: pilot,
+            body: JSON.stringify({ direction: 'incoming', from: pilot, senderId: pilot, chatId: replyChat,
               text: original, ...(originalId && { messageId: originalId }),
               ...(timestamp !== undefined && { timestamp }), ...(voice && { inputSource: 'voice' }), replyMode: 'inline' }),
             signal: AbortSignal.timeout(submissionMode ? 45000 : 15000),
@@ -158,7 +185,7 @@ export function createPilotHandler({ legacy, getConfig, fetchImpl = fetch, logge
       const response = await fetchImpl(config.gatewayUrl.replace(/\/$/, '') + '/tools/invoke', {
         method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${config.gatewayToken}` },
         body: JSON.stringify({ tool: 'message', sessionKey: 'main', idempotencyKey: `samudra-pilot-${key}`,
-          args: { action: 'send', channel: 'whatsapp', accountId: 'default', target: config.pilotPhone, message: reply } }),
+          args: { action: 'send', channel: 'whatsapp', accountId: 'default', target: chat.id ?? config.pilotPhone, message: reply } }),
         signal: AbortSignal.timeout(20000),
       });
       if (!response.ok) throw new Error('gateway_http');

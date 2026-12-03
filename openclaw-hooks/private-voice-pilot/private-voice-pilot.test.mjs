@@ -51,6 +51,17 @@ function event(action, messageId, fields = {}) {
   } };
 }
 
+const testGroup = '120363400010101010@g.us';
+const otherGroup = '120363400020202020@g.us';
+
+function groupEvent(action, messageId, fields = {}, chatId = testGroup) {
+  return {
+    ...event(action, messageId, { from: chatId, conversationId: chatId, isGroup: true,
+      metadata: { senderId: sender }, ...fields }),
+    sessionKey: `agent:samudra-reporting:whatsapp:group:${chatId}`,
+  };
+}
+
 test('sends raw transcript once with its original metadata and delivers the backend decision', async (t) => {
   const { handler, makeHandler, requests, config } = fixture(t);
   const transcript = '  Ｎｇａｐｏｒ？  Ombak besar di Pantai Lampuk sekarang. ';
@@ -96,7 +107,7 @@ test('typed private messages reach the shared backend recognition', async (t) =>
   assert.equal(requests[1].body.inputSource, undefined);
 });
 
-test('groups, unmatched senders, and old received contexts cannot forward transcripts', async (t) => {
+test('groups are opt-in and unmatched senders or old contexts cannot forward transcripts', async (t) => {
   const { handler, requests, legacyEvents, voiceDirectory } = fixture(t);
   const context = new VoiceContextStore(voiceDirectory);
   const key = createHash('sha256').update(JSON.stringify([sender, 'old'])).digest('hex');
@@ -107,6 +118,51 @@ test('groups, unmatched senders, and old received contexts cannot forward transc
   await handler(event('received', 'group', { isGroup: true }));
   await handler(event('transcribed', 'group', { isGroup: true, transcript: 'Lapor' }));
   assert.deepEqual(requests, []);
+  assert.equal(legacyEvents.length, 1);
+});
+
+test('sends group text reports and plain follow-ups to staging under the real sender', async (t) => {
+  const { handler, requests, config } = fixture(t);
+  config.testGroupId = testGroup;
+  for (const [messageId, content] of [['group-report', '!lapor ombak besar'], ['group-answer', 'Pantai Samas']]) {
+    await handler(groupEvent('received', messageId, { content, mediaType: undefined }));
+  }
+  const forwarded = requests.filter(({ pathname }) => pathname === '/api/openclaw/webhook');
+  const sent = requests.filter(({ pathname }) => pathname === '/tools/invoke');
+  assert.deepEqual(forwarded.map(({ body }) => [body.text, body.chatId, body.senderId]), [
+    ['!lapor ombak besar', testGroup, sender], ['Pantai Samas', testGroup, sender],
+  ]);
+  assert.deepEqual(sent.map(({ body }) => body.args.target), [testGroup, testGroup]);
+});
+
+test('pairs a group voice transcript with its original group, sender, and timestamp', async (t) => {
+  const { handler, requests, config } = fixture(t);
+  config.testGroupId = testGroup;
+  const transcript = 'Lapor ombak besar di Pantai Samas';
+  await handler(groupEvent('received', 'group-audio'));
+  await handler(groupEvent('transcribed', 'group-audio', { transcript }, otherGroup));
+  await handler(groupEvent('transcribed', 'group-audio', { transcript, metadata: { senderId: '628999999999@s.whatsapp.net' } }));
+  assert.equal(requests.length, 0);
+  const original = groupEvent('transcribed', 'group-audio', { transcript, timestamp: originalTimestamp + 10 });
+  await Promise.all([handler(original), handler(original)]);
+  assert.deepEqual(requests.map(({ pathname }) => pathname), ['/api/health', '/api/openclaw/webhook', '/tools/invoke']);
+  assert.deepEqual(requests[1].body, { direction: 'incoming', from: sender, senderId: sender, chatId: testGroup,
+    text: transcript, messageId: 'group-audio', timestamp: originalTimestamp, inputSource: 'voice', replyMode: 'inline' });
+  assert.equal(requests[2].body.args.target, testGroup);
+});
+
+test('keeps the pilot scoped to one group and tester when metadata is missing or conflicting', async (t) => {
+  const { handler, config, requests, legacyEvents } = fixture(t);
+  config.testGroupId = testGroup;
+  const typed = { content: '!lapor ombak besar di Samas', mediaType: undefined };
+  await handler(groupEvent('received', 'other-group', typed, otherGroup));
+  await handler(groupEvent('received', 'group-other-sender', { ...typed, metadata: { senderId: '628999999999@s.whatsapp.net' } }));
+  await handler(groupEvent('received', 'group-no-sender', { ...typed, metadata: {} }));
+  await handler(groupEvent('received', 'group-conflict', { ...typed, conversationId: otherGroup }));
+  await handler(groupEvent('received', 'bot-own-message', { ...typed, fromMe: true }));
+  config.enabled = false;
+  await handler(groupEvent('received', 'group-disabled', typed));
+  assert.equal(requests.length, 0);
   assert.equal(legacyEvents.length, 1);
 });
 
