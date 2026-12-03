@@ -4,19 +4,37 @@ import { Hono } from "hono";
 const replies: string[] = [];
 const logged: Record<string, string>[] = [];
 const redisValues = new Map<string, string>();
+const redisExpiries = new Map<string, number>();
+let redisNow = 0;
 const headers = { "content-type": "application/json", authorization: "Bearer test-gateway-token" };
 mock.module("../config", () => ({ OPENCLAW_WEBHOOK_TOKEN: "test-gateway-token", REPORTER_HMAC_SECRET: "test-reporter-secret-at-least-32-characters", DATABASE_URL: "sqlite://:memory:" }));
 mock.module("../lib/redis", () => ({ redis: {
   xAdd: async (_key: string, _id: string, fields: Record<string, string>) => { logged.push(fields); return "0-0"; },
-  get: async (key: string) => redisValues.get(key) ?? null,
-  set: async (key: string, token: string) => {
-    if (redisValues.has(key)) return null;
+  get: async (key: string) => (redisExpiries.get(key) ?? Infinity) <= redisNow ? null : redisValues.get(key) ?? null,
+  del: async (key: string) => Number(redisValues.delete(key)),
+  set: async (key: string, token: string, options?: { NX?: boolean; EX?: number }) => {
+    if (options?.NX && redisValues.has(key)) return null;
     redisValues.set(key, token);
+    if (options?.EX !== undefined) redisExpiries.set(key, redisNow + options.EX);
     return "OK";
   },
-  eval: async (_script: string, { keys, arguments: [token, , mode, reply] }: { keys: [string, string]; arguments: string[] }) => {
+  eval: async (_script: string, { keys, arguments: [token, , mode, reply, , , outcome, stored] }: {
+    keys: [string, string, string?, string?]; arguments: string[];
+  }) => {
+    if (keys.length === 3) {
+      const [commandKey, draftKey, lockKey] = keys;
+      if (redisValues.get(draftKey) !== mode || redisValues.has(commandKey) || redisValues.has(lockKey!)) return 0;
+      redisValues.set(commandKey, token!);
+      redisValues.set(lockKey!, token!);
+      return 1;
+    }
     if (redisValues.get(keys[0]) !== token) return 0;
     if (mode === "queue") replies.push(reply!);
+    const [, , draftKey, lockKey] = keys;
+    if (draftKey && lockKey && redisValues.get(lockKey) === token) {
+      if (outcome === "complete" && redisValues.get(draftKey) === stored) redisValues.delete(draftKey);
+      redisValues.delete(lockKey);
+    }
     redisValues.set(keys[0], "done");
     return 1;
   },
@@ -30,6 +48,8 @@ const forwardedHeaders: Headers[] = [];
 beforeEach(() => {
   replies.length = 0;
   redisValues.clear();
+  redisExpiries.clear();
+  redisNow = 0;
   urls.length = 0;
   logged.length = 0;
   forwardedHeaders.length = 0;
@@ -54,10 +74,22 @@ test("WhatsApp forwards original message time, identity and explicit observation
   expect(replies[0]).toContain("riwayat");
 });
 
-test("WhatsApp never uses webhook arrival to invent observation time", async () => {
-  await app.request("/api/openclaw/webhook", { method: "POST", headers, body: JSON.stringify({ direction: "incoming", from: "fisherman", text: "!lapor lampuuk peralihan angin waktu=sekarang" }) });
+test.each(["waktu=sekarang", "sekarang", "1 jam yang lalu"])("WhatsApp requires an original message timestamp for %s", async (time) => {
+  await app.request("/api/openclaw/webhook", { method: "POST", headers, body: JSON.stringify({ direction: "incoming", from: "fisherman", text: `!lapor lampuuk peralihan angin ${time}` }) });
   expect(urls[0]!.searchParams.has("observed_at")).toBe(false);
-  expect(replies[0]).toContain("waktu=sekarang");
+  expect(replies[0]).toContain("misalnya sekarang atau 1 jam yang lalu");
+});
+
+test("typed WhatsApp defaults to the message time only when the observation time is omitted", async () => {
+  const timestamp = Date.parse("2026-10-15T08:00:00+07:00");
+  const report = "!lapor ombak besar di pantai samas";
+  await incoming(report, { timestamp: timestamp / 1000 });
+  expect(urls[0]!.searchParams.get("created_at_client")).toBe(String(timestamp));
+  expect(urls[0]!.searchParams.get("observed_at")).toBe(String(timestamp));
+  await incoming(report);
+  await incoming(`${report} waktu=tidak-jelas`, { timestamp });
+  await incoming(`${report} kemarin`, { timestamp });
+  expect(urls.slice(1).map((url) => url.searchParams.get("observed_at"))).toEqual([null, null, null]);
 });
 
 test("WhatsApp provisional acknowledgement does not promise a warning or more threshold votes", async () => {
@@ -90,10 +122,11 @@ test("WhatsApp mixed-report reply preserves the provisional note and current war
   expect(replies[0]).not.toContain("Aman");
 });
 
-test("WhatsApp explicit sekarang uses original message creation, including delayed delivery", async () => {
+test.each([["waktu=sekarang", 0], ["sekarang", 0], ["1 jam yang lalu", 3_600_000]])("typed WhatsApp %s uses the original message time", async (time, offset) => {
   const timestamp = Date.parse("2026-10-15T08:00:00+07:00");
-  await app.request("/api/openclaw/webhook", { method: "POST", headers, body: JSON.stringify({ direction: "incoming", from: "fisherman", timestamp, text: "!lapor lampuuk peralihan angin waktu=sekarang" }) });
-  expect(urls[0]!.searchParams.get("observed_at")).toBe(String(timestamp));
+  await app.request("/api/openclaw/webhook", { method: "POST", headers, body: JSON.stringify({ direction: "incoming", from: "fisherman", timestamp, text: `!lapor ombak besar di pantai samas ${time}` }) });
+  expect(urls[0]!.searchParams.get("created_at_client")).toBe(String(timestamp));
+  expect(urls[0]!.searchParams.get("observed_at")).toBe(String(timestamp - offset));
 });
 
 test("WhatsApp submits a normalized transcript immediately with its original observation time", async () => {
@@ -177,6 +210,61 @@ test("natural-language reports get targeted prompts only for the missing informa
   expect(replies[1]).toContain("Tanda alam apa yang terlihat");
   expect(replies[2]).toContain("Awannya turun");
   expect(urls).toHaveLength(0);
+});
+
+test.each([
+  { report: "!lapor ombak besar", answer: "Pantai Samas", question: "nama pantainya", offset: 0 },
+  { report: "!lapor Samas 1 jam yang lalu", answer: "Ombak besar", question: "tanda alam yang terlihat", offset: 3_600_000 },
+])("a plain answer completes the report missing $question", async ({ report, answer, question, offset }) => {
+  const timestamp = Date.parse("2026-10-15T08:00:00+07:00");
+  const prompt = await incoming(report, { timestamp, messageId: "draft-1", replyMode: "inline" });
+  expect(await prompt.json()).toMatchObject({ reply: expect.stringContaining(`Balas dengan ${question} saja`) });
+  expect(urls).toHaveLength(0);
+
+  const responses = await Promise.all(["answer-1", "answer-2"].map(async (messageId) =>
+    (await incoming(answer, { timestamp: timestamp + 5000, messageId, replyMode: "inline" })).json() as Promise<{ reply?: string }>));
+  expect(responses.filter((response) => response.reply)).toHaveLength(1);
+  expect(urls).toHaveLength(1);
+  expect(Object.fromEntries(urls[0]!.searchParams)).toMatchObject({
+    beach_location: "pantai_samas", lik_codes: "Wn-4", message_id: "draft-1",
+    created_at_client: String(timestamp), observed_at: String(timestamp - offset),
+  });
+});
+
+test("an incomplete report with both details missing requires a full resend", async () => {
+  await incoming("!lapor Wn-4", { messageId: "first" });
+  const bothMissing = await incoming("!lapor", { messageId: "second", replyMode: "inline" });
+  expect(await bothMissing.json()).toMatchObject({ reply: expect.stringContaining("Kirim ulang laporan dengan detailnya.") });
+  const answer = await incoming("Pantai Samas", { messageId: "answer" });
+  expect(await answer.json()).toMatchObject({ handled: false });
+  expect(urls).toHaveLength(0);
+});
+
+test("a pending report is scoped to the reporter and chat and expires", async () => {
+  const chat = { chatId: "120363406080394106@g.us" };
+  await incoming("!lapor ombak besar", { ...chat, messageId: "group-draft" });
+  const cases = [
+    { ...chat, from: "628999999999@c.us", messageId: "other-person" },
+    { messageId: "other-chat" },
+  ];
+  for (const extra of cases) {
+    expect(await (await incoming("Pantai Samas", extra)).json()).toMatchObject({ handled: false });
+  }
+  redisNow += 5 * 60;
+  expect(await (await incoming("Pantai Samas", { ...chat, messageId: "expired" })).json()).toMatchObject({ handled: false });
+  expect(urls).toHaveLength(0);
+});
+
+test("the reporter can resend an answer after a submission error", async () => {
+  await incoming("!lapor ombak besar", { messageId: "retry-draft" });
+  const submit = globalThis.fetch;
+  globalThis.fetch = mock(async () => new Response(null, { status: 502 })) as unknown as typeof fetch;
+  const failed = await incoming("Pantai Samas", { messageId: "failed-answer", replyMode: "inline" });
+  expect(await failed.json()).toMatchObject({ reply: expect.stringContaining("pemrosesan gagal") });
+  globalThis.fetch = submit;
+  await incoming("Pantai Samas", { messageId: "retry-answer" });
+  expect(urls).toHaveLength(1);
+  expect(urls[0]!.searchParams.get("message_id")).toBe("retry-draft");
 });
 
 test("a duplicate delivery gets no second inline or queued reply", async () => {

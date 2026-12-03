@@ -7,13 +7,14 @@ import { gatewayAuth } from "../middleware/gatewayAuth";
 import { normalizeWhatsAppSender } from "../lib/reporter";
 import { beachName, formatActiveWarning, formatObservationList, listActiveWhatsAppWarnings, noActiveWarning, type WarningResult } from "../lib/whatsapp-status";
 import {
-	parseLaporCommand,
+	parseLaporDetails,
+	normalizeWhatsAppText,
 	parsePeringatanCommand,
 	getMissingLocationMessage,
 	getMissingSignsMessage,
 	matchWhatsAppCommand,
 	MAX_VOICE_TRANSCRIPT_LENGTH,
-	voiceSaysNow,
+	relativeObservationOffsetMs,
 } from "../lib/whatsapp-commands";
 
 const route = new Hono();
@@ -37,6 +38,7 @@ const EXPERIMENT_ID_REGEX = /\[([A-Z0-9-]+)\]/;
 const REPORT_FAILURE = "Laporan belum dapat dikonfirmasi karena pemrosesan gagal. Silakan coba kirim lagi.";
 const STATUS_FAILURE = "Info peringatan belum dapat diambil. Silakan coba lagi.";
 const COMMAND_CLARIFICATION = "Perintah belum jelas. Mulai ulang pesan dengan Lapor untuk mencatat pengamatan, atau Peringatan untuk melihat peringatan aktif.";
+const DRAFT_TTL_SECONDS = 5 * 60;
 const COMMAND_CLAIM_SECONDS = 120;
 const COMMAND_RECEIPT_SECONDS = 7 * 24 * 60 * 60;
 
@@ -49,21 +51,90 @@ type SubmissionReceipt = {
 	signAssessment?: { unrankedCodes?: string[] };
 };
 
+type ReportDetails = { beachLocation: string; likCodes: string[] };
+type ReportInput = Pick<OpenClawWebhookEvent, "messageId" | "timestamp" | "observedAt"> & {
+	text: string;
+	voice?: { rawText: string; normalizedText: string };
+};
+type ReportDraft = {
+	input: ReportInput;
+	beachLocation: string | null;
+	likCodes: string[];
+};
+type DraftAnswer = {
+	key: string;
+	stored: string;
+	input: ReportInput;
+	details: ReportDetails;
+};
+
+function reportDraftKey(chatId: string, sender: string): string {
+	const conversation = normalizeWhatsAppSender(chatId) ?? chatId;
+	const scope = new Bun.CryptoHasher("sha256").update(JSON.stringify([conversation, sender])).digest("hex");
+	return `whatsapp:report-draft:${scope}`;
+}
+
+async function findDraftAnswer(key: string, text: string, timestamp: OpenClawWebhookEvent["timestamp"]): Promise<DraftAnswer | null> {
+	const stored = await redis.get(key);
+	if (!stored) return null;
+	const draft = JSON.parse(stored) as ReportDraft;
+	const initialTime = parseMessageTimestamp(draft.input.timestamp);
+	const answerTime = parseMessageTimestamp(timestamp);
+	if (initialTime !== undefined && answerTime !== undefined && answerTime < initialTime) return null;
+
+	const response = normalizeWhatsAppText(text);
+	const answer = parseLaporDetails(response);
+	// A location in a sign reply must agree with the location already recorded.
+	if (draft.beachLocation && answer.beachLocation && answer.beachLocation !== draft.beachLocation) return null;
+	const beachLocation = draft.beachLocation ?? answer.beachLocation;
+	const likCodes = draft.beachLocation ? answer.likCodes : draft.likCodes;
+	if (!beachLocation || !likCodes.length) return null;
+
+	// A time in a location-only report describes the signs supplied by the reply.
+	const original = draft.beachLocation ? `${likCodes.join(" ")} ${draft.input.text}` : draft.input.text;
+	return {
+		key, stored, details: { beachLocation, likCodes },
+		input: { ...draft.input, text: `${original}\n${response}` },
+	};
+}
+
+async function claimDraftAnswer(key: string, token: string, answer: DraftAnswer): Promise<boolean> {
+	const result = await redis.eval(`
+		if redis.call('GET', KEYS[2]) ~= ARGV[3] then return 0 end
+		if redis.call('EXISTS', KEYS[1], KEYS[3]) ~= 0 then return 0 end
+		redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+		redis.call('SET', KEYS[3], ARGV[1], 'EX', ARGV[2])
+		return 1`, {
+		keys: [key, answer.key, answer.key + ":answer"],
+		arguments: [token, String(COMMAND_CLAIM_SECONDS), answer.stored],
+	});
+	return result === 1;
+}
+
 function quoteReply(text: string, reply: string): string {
 	return `${text.trim().slice(0, 1500).split(/\r?\n/).map((line) => `> ${line}`).join("\n")}\n\n${reply}`;
 }
 
-async function finishCommand(key: string, token: string, target: string, reply: string, inline: boolean): Promise<boolean> {
-	// Check lock ownership and enqueue the legacy reply in the same Redis operation.
+async function finishCommand(
+	key: string, token: string, target: string, reply: string, inline: boolean, answer: DraftAnswer | null, submitted: boolean,
+): Promise<boolean> {
+	// Complete the draft and enqueue the legacy reply while the command lock is held.
 	const completed = await redis.eval(`
 		if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
 		if ARGV[3] == 'queue' then
 			redis.call('XADD', KEYS[2], '*', 'text', ARGV[4], 'target', ARGV[5], 'timestamp', ARGV[6], 'type', 'reply')
 		end
+		if #KEYS == 4 and redis.call('GET', KEYS[4]) == ARGV[1] then
+			if ARGV[7] == 'complete' and redis.call('GET', KEYS[3]) == ARGV[8] then
+				redis.call('DEL', KEYS[3])
+			end
+			redis.call('DEL', KEYS[4])
+		end
 		redis.call('SET', KEYS[1], 'done', 'EX', ARGV[2])
 		return 1`, {
-		keys: [key, OPENCLAW_OUTBOUND_STREAM],
-		arguments: [token, String(COMMAND_RECEIPT_SECONDS), inline ? "inline" : "queue", reply, target, String(Date.now())],
+		keys: [key, OPENCLAW_OUTBOUND_STREAM, ...(answer ? [answer.key, answer.key + ":answer"] : [])],
+		arguments: [token, String(COMMAND_RECEIPT_SECONDS), inline ? "inline" : "queue", reply, target, String(Date.now()),
+			submitted ? "complete" : "retry", answer?.stored ?? ""],
 	});
 	return completed === 1;
 }
@@ -76,37 +147,49 @@ function stableMessageId(event: OpenClawWebhookEvent, target: string, text: stri
 	return `fallback:${new Bun.CryptoHasher("sha256").update(JSON.stringify([target, sender, timestamp, text])).digest("hex")}`;
 }
 
-async function handleLapor(text: string, chatId: string, event: OpenClawWebhookEvent, normalizedText: string): Promise<string> {
-	const result = parseLaporCommand(text);
-
-	if (!result.ok) {
-		const question = result.missing === "location" ? getMissingLocationMessage() : result.clarification ?? getMissingSignsMessage();
-		return `${question} Kirim ulang laporan dengan detailnya.`;
+async function startLapor(input: ReportInput, chatId: string, sender: string | null, draftKey: string | null): Promise<string> {
+	const { beachLocation, likCodes, clarification } = parseLaporDetails(input.text);
+	if (beachLocation && likCodes.length) {
+		if (draftKey) await redis.del(draftKey);
+		return submitLapor({ beachLocation, likCodes }, input, chatId, sender);
 	}
 
+	const question = beachLocation ? clarification ?? getMissingSignsMessage() : getMissingLocationMessage();
+	if (draftKey && input.messageId && Boolean(beachLocation) !== Boolean(likCodes.length)) {
+		const draft: ReportDraft = { input, beachLocation, likCodes };
+		await redis.set(draftKey, JSON.stringify(draft), { EX: DRAFT_TTL_SECONDS });
+		const detail = beachLocation ? "tanda alam yang terlihat" : "nama pantainya";
+		return `${question} Balas dengan ${detail} saja.`;
+	}
+
+	if (draftKey) await redis.del(draftKey);
+	return `${question} Kirim ulang laporan dengan detailnya.`;
+}
+
+async function submitLapor(report: ReportDetails, input: ReportInput, chatId: string, sender: string | null): Promise<string> {
+	const { text, voice } = input;
 	const params = new URLSearchParams({
-		beach_location: result.beachLocation,
-		lik_codes: result.likCodes.join(","),
+		beach_location: report.beachLocation,
+		lik_codes: report.likCodes.join(","),
 		channel: "WA",
 	});
-	const createdAtClient = parseMessageTimestamp(event.timestamp);
-	const voice = event.inputSource === "voice";
+	const createdAtClient = parseMessageTimestamp(input.timestamp);
 	const explicitTime = /\bwaktu\s*=\s*(\S+)/i.exec(text);
 	const timeToken = voice ? explicitTime?.[1]?.replace(/[.!?,;]+$/, "") : text.match(/\bwaktu=(\S+)/i)?.[1];
-	const speechTime = voice && !/\bwaktu\s*=/.test(text) && voiceSaysNow(text);
-	// "sekarang" means when this message was composed, never webhook receipt.
-	const observedAt = (timeToken === "sekarang" || speechTime) && event.observedAt === undefined
-		? createdAtClient : parseMessageTimestamp(event.observedAt ?? timeToken);
+	const offsetMs = timeToken === "sekarang" ? 0
+		: /\bwaktu\s*=/.test(text) ? undefined : relativeObservationOffsetMs(text);
+	// Relative and omitted observation times use the original WhatsApp timestamp.
+	const observedAt = offsetMs !== undefined && input.observedAt === undefined
+		? createdAtClient === undefined ? undefined : createdAtClient - offsetMs
+		: parseMessageTimestamp(input.observedAt ?? timeToken);
 	if (createdAtClient !== undefined) params.set("created_at_client", String(createdAtClient));
-	if (observedAt !== undefined) params.set("observed_at", String(observedAt));
-	if (event.messageId) params.set("message_id", event.messageId);
-	// Legacy personal `from` values are supported, but group addresses never identify a sender.
-	const sender = normalizeWhatsAppSender(event.senderId === undefined ? event.from : event.senderId);
+	if (observedAt !== undefined && observedAt > 0) params.set("observed_at", String(observedAt));
+	if (input.messageId) params.set("message_id", input.messageId);
 
 	try {
 		const res = await fetch(
 			`http://localhost:3000/api/report/submit?${params.toString()}`,
-			{ ...(voice && { method: "POST", body: JSON.stringify({ rawText: event.text, normalizedText }) }), headers: {
+			{ ...(voice && { method: "POST", body: JSON.stringify(voice) }), headers: {
 				authorization: `Bearer ${OPENCLAW_WEBHOOK_TOKEN}`,
 				...(voice && { "content-type": "application/json" }),
 				...(sender && { "x-whatsapp-sender": sender }),
@@ -117,10 +200,10 @@ async function handleLapor(text: string, chatId: string, event: OpenClawWebhookE
 		const data = await res.json() as SubmissionReceipt | null;
 		if (data?.ok !== true || typeof data.reportId !== "string" || !data.reportId.trim()) return REPORT_FAILURE;
 
-		const details = `Pantai — ${beachName(result.beachLocation)}\nTanda tercatat — ${formatObservationList(result.likCodes)}`;
+		const details = `Pantai — ${beachName(report.beachLocation)}\nTanda tercatat — ${formatObservationList(report.likCodes)}`;
 		if (data.status === "archived") return `Laporan diterima sebagai riwayat. Pengamatan sudah terlalu lama untuk peringatan saat ini.\n${details}`;
 		if (data.status === "time_uncertain") {
-			return `Laporan diterima sebagai riwayat.\n${details}\nKapan tanda ini terlihat? Kirim ulang dengan waktu=sekarang jika sedang diamati, atau sertakan waktu pengamatan dengan zona waktu, misalnya waktu=2026-11-24T08:00:00+07:00.`;
+			return `Laporan diterima sebagai riwayat.\n${details}\nKapan tanda ini terlihat? Kirim ulang laporan lengkap dengan waktu pengamatan, misalnya sekarang atau 1 jam yang lalu. Untuk tanggal dan jam tertentu, sertakan zona waktu, misalnya waktu=2026-11-24T08:00:00+07:00.`;
 		}
 
 		const provisional = data.signAssessment?.unrankedCodes ?? [];
@@ -129,7 +212,7 @@ async function handleLapor(text: string, chatId: string, event: OpenClawWebhookE
 		if (data.status === "queued") lines.push("Status laporan — menunggu laporan tambahan untuk evaluasi.");
 		else if (data.status === "pending_validation") lines.push("Status laporan — bukti belum cukup untuk evaluasi peringatan.");
 		else if (data.status === "triggered") {
-			const active = data.shouldDistribute && data.alertEvent ? formatActiveWarning(result.beachLocation, data.alertEvent) : null;
+			const active = data.shouldDistribute && data.alertEvent ? formatActiveWarning(report.beachLocation, data.alertEvent) : null;
 			if (data.shouldDistribute && !active) return REPORT_FAILURE;
 			lines.push(active ?? "Laporan telah dievaluasi. Hasil laporan ini belum memicu peringatan baru.");
 		} else return REPORT_FAILURE;
@@ -193,15 +276,21 @@ route.post("/openclaw/webhook", gatewayAuth, async (c) => {
 				return c.json({ success: false, error: "Voice input requires inline delivery, a provider message ID, and a bounded transcript" }, 400);
 			}
 			const match = matchWhatsAppCommand(text, voice);
-			const command = match?.command;
 			const originalId = stableMessageId(body, replyTarget, text);
+			const sender = normalizeWhatsAppSender(body.senderId === undefined ? from : body.senderId);
+			const draftKey = sender && originalId && text.length <= MAX_VOICE_TRANSCRIPT_LENGTH
+				? reportDraftKey(replyTarget, sender) : null;
+			const answer = !match && draftKey ? await findDraftAnswer(draftKey, text, body.timestamp) : null;
+			const command = answer ? "lapor" : match?.command;
 			const key = command && originalId ? `whatsapp:commands:${originalId}` : null;
 			const token = crypto.randomUUID();
 			const handled = { success: true, handled: true, command };
 			const failure = command === "lapor" ? REPORT_FAILURE : STATUS_FAILURE;
 			if (key) {
 				try {
-					if (await redis.set(key, token, { NX: true, EX: COMMAND_CLAIM_SECONDS }) !== "OK") {
+					const claimed = answer ? await claimDraftAnswer(key, token, answer)
+						: await redis.set(key, token, { NX: true, EX: COMMAND_CLAIM_SECONDS }) === "OK";
+					if (!claimed) {
 						return c.json({ ...handled, duplicate: true });
 					}
 				} catch (error) {
@@ -219,7 +308,7 @@ route.post("/openclaw/webhook", gatewayAuth, async (c) => {
 				...(body.observedAt !== undefined && { observedAt: String(body.observedAt) }),
 				...(experimentId && { experimentId }),
 			});
-			if (!match) {
+			if (!match && !answer) {
 				if (!voice) await logIncoming();
 				return c.json({ success: true, handled: false });
 			}
@@ -227,9 +316,16 @@ route.post("/openclaw/webhook", gatewayAuth, async (c) => {
 			let reply: string;
 			try {
 				await logIncoming();
-				reply = command === "lapor"
-					? await handleLapor(match.body, replyTarget, { ...body, messageId: originalId }, match.normalizedText)
-					: command === "peringatan" ? await handlePeringatan(match.body) : COMMAND_CLARIFICATION;
+				if (answer) {
+					reply = await submitLapor(answer.details, answer.input, replyTarget, sender);
+				} else if (match?.command === "lapor") {
+					reply = await startLapor({
+						text: match.body, messageId: originalId, timestamp: body.timestamp, observedAt: body.observedAt,
+						...(voice && { voice: { rawText: text, normalizedText: match.normalizedText } }),
+					}, replyTarget, sender, draftKey);
+				} else {
+					reply = match?.command === "peringatan" ? await handlePeringatan(match.body) : COMMAND_CLARIFICATION;
+				}
 			} catch (error) {
 				console.error("[openclaw-webhook] command failed:", error);
 				reply = failure;
@@ -237,7 +333,7 @@ route.post("/openclaw/webhook", gatewayAuth, async (c) => {
 
 			const quoted = quoteReply(text, reply);
 			try {
-				if (key && !await finishCommand(key, token, replyTarget, quoted, inline)) {
+				if (key && !await finishCommand(key, token, replyTarget, quoted, inline, answer, reply !== REPORT_FAILURE)) {
 					return c.json({ ...handled, duplicate: true });
 				}
 				if (!key && !inline) await sendOpenClawReply(replyTarget, quoted);

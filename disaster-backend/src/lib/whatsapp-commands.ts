@@ -17,7 +17,7 @@ const REPORT_INTENT_PREFIX = /^(?:(?:aku|saya|kami|kita)\s+)?(?:(?:mau|ingin|moh
 const VOICE_WARNING = /^!?peringatan(?![\p{L}\p{N}_])/u;
 const TYPED_WARNING = /^!peringatan(?![\p{L}\p{N}_])/u;
 
-function normalizeText(raw: string): string {
+export function normalizeWhatsAppText(raw: string): string {
 	return raw.normalize("NFKC").toLowerCase().replace(/\r\n?/g, "\n")
 		.replace(/[^\S\n]+/g, " ").replace(/@\d+ */g, "").trim();
 }
@@ -41,7 +41,7 @@ function withinTwoEdits(actual: string, expected: string): boolean {
 }
 
 export function matchWhatsAppCommand(raw: string, voice: boolean): CommandMatch | null {
-	const normalizedText = normalizeText(raw);
+	const normalizedText = normalizeWhatsAppText(raw);
 	const text = normalizedText.replace(GREETING, "");
 	const report = text.match(REPORT_START);
 	if (report) return { command: "lapor", body: afterCommand(text, report[0].length), normalizedText };
@@ -65,39 +65,89 @@ export function matchWhatsAppCommand(raw: string, voice: boolean): CommandMatch 
 	return { command: "clarify", body, normalizedText };
 }
 
-export function voiceSaysNow(text: string): boolean {
-	return /\b(?:waktu\s+)?sekarang[.!?,\s]*$/i.test(text)
-		&& !/\b(?:kemarin|tadi|sebelumnya|besok|nanti|lalu|pukul|jam)\b/i.test(text)
-		&& !/\b(?:hari|minggu|bulan|tahun)\s+(?:ini|depan)\b/i.test(text)
-		&& !/\b(?:\d+|satu|dua|tiga|empat|lima|enam|tujuh|delapan|sembilan|sepuluh)\s+(?:menit|detik|hari|minggu|bulan|tahun)\b/i.test(text)
-		&& !/\b(?:tidak|bukan|belum|jangan|nggak|enggak|gak)\s+(?:untuk\s+|waktu\s+)?sekarang\b/i.test(text);
+const NUMBER_WORDS = { satu: 1, dua: 2, tiga: 3, empat: 4, lima: 5, enam: 6, tujuh: 7, delapan: 8, sembilan: 9 };
+const TIME_AMOUNTS: Record<string, number> = { ...NUMBER_WORDS, setengah: 0.5, sepuluh: 10, sebelas: 11 };
+const TIME_UNITS_MS: Record<string, number> = { detik: 1000, menit: 60_000, jam: 3_600_000, hari: 86_400_000 };
+const DIGIT_WORDS = `(?:${Object.keys(NUMBER_WORDS).join("|")})`;
+const AMOUNT_PATTERN = String.raw`(?:\d+|setengah|sepuluh|sebelas|${DIGIT_WORDS}(?:\s+(?:belas|puluh(?:\s+${DIGIT_WORDS})?))?)`;
+const UNIT_PATTERN = Object.keys(TIME_UNITS_MS).join("|");
+const RELATIVE_TIME = new RegExp(
+	String.raw`(?<!\d[.,-])(?<!-)\b(?:waktu\s+)?(?:(?<now>sekarang)|(?:tadi\s+)?(?:sekitar\s+)?`
+	+ String.raw`(?:(?<amount>${AMOUNT_PATTERN})\s+(?<unit>${UNIT_PATTERN})|(?<singular>se(?:${UNIT_PATTERN})))\s+(?:yang\s+)?lalu)\b`,
+	"gi",
+);
+const OTHER_TIME = /\b(?:kemarin|tadi|sebelum(?:nya)?|besok|nanti|pukul|jam|sekarang|semalam|lusa)\b|\b(?:pagi|siang|sore|malam|hari|minggu|bulan|tahun)\s+(?:ini|depan|lalu)\b|\byang\s+lalu\b/i;
+const OTHER_DURATION = new RegExp(String.raw`\b${AMOUNT_PATTERN}\s+(?:${UNIT_PATTERN}|minggu|bulan|tahun)\b`, "i");
+const CLOCK_OR_DATE = /\b(?:\d{1,2}:\d{2}|\d{4}-\d{2}-\d{2})\b/;
+const PARTIAL_AMOUNT = /\b(?:puluh|belas|(?:se)?ratus|(?:se)?ribu|(?:se)?juta)\s*$/i;
+const AMOUNT_RANGE = new RegExp(String.raw`\b${AMOUNT_PATTERN}\s*(?:atau|sampai|hingga|[-–—])\s*$`, "i");
+const NEGATED_TIME = /\b(?:tidak|tak|bukan|belum|jangan|nggak|enggak|gak|tanpa)\s+(?:(?:untuk|waktu|sekitar|sampai)\s+)*$/i;
+const TIME_CLAUSE_BREAK = /[.!?;,\r\n]+|\b(?:tapi|tetapi|namun|melainkan|sedangkan)\b|\bdan\s+(?=(?:sekarang\s+)?(?:saya|aku|kami|kita)\b)/i;
+
+function hasReportObservation(clause: string): boolean {
+	return /\bwn-\d+\b/i.test(clause) || matchReportObservations(clause).codes.length > 0;
+}
+
+function parseTimeAmount(amount: string): number {
+	const [first, scale, last] = amount.toLowerCase().split(/\s+/);
+	const count = TIME_AMOUNTS[first!] ?? Number(first);
+	if (scale === "belas") return count + 10;
+	if (scale === "puluh") return count * 10 + (last ? TIME_AMOUNTS[last]! : 0);
+	return count;
+}
+
+export function relativeObservationOffsetMs(text: string): number | undefined {
+	const [match, competing] = text.matchAll(RELATIVE_TIME);
+	// Default to the message time only when there is no time detail to interpret.
+	if (!match) return OTHER_TIME.test(text) || OTHER_DURATION.test(text) || CLOCK_OR_DATE.test(text) ? undefined : 0;
+	if (competing) return undefined;
+	const beforeTime = text.slice(0, match.index);
+	if (NEGATED_TIME.test(beforeTime) || PARTIAL_AMOUNT.test(beforeTime) || AMOUNT_RANGE.test(beforeTime)) return undefined;
+	const remainder = beforeTime + " " + text.slice(match.index + match[0].length);
+	if (OTHER_TIME.test(remainder) || OTHER_DURATION.test(remainder) || CLOCK_OR_DATE.test(remainder) || /\blalu\b/i.test(remainder)) return undefined;
+
+	// Keep time phrases attached to an observation or an adjacent report detail.
+	const clauses = text.split(TIME_CLAUSE_BREAK).map((clause) => clause.trim()).filter(Boolean);
+	const index = clauses.findIndex((clause) => clause.includes(match[0]));
+	if (index === -1) return undefined;
+	const detail = clauses[index]!.replace(match[0], " ").trim();
+	if (!hasReportObservation(detail)) {
+		const standaloneTime = !detail || /^(?:ya|bang|pak|bu|kak|terima kasih)(?:\s+(?:bang|pak|bu|kak))?$/i.test(detail);
+		const locationDetail = /^(?:di|dekat|sekitar|pantai)\b/i.test(detail) && matchReportBeach(detail) !== null;
+		if (!(standaloneTime || locationDetail)) return undefined;
+		if (![clauses[index - 1], clauses[index + 1]].some((clause) => clause && hasReportObservation(clause))) return undefined;
+	}
+
+	const { now, amount, unit, singular } = match.groups!;
+	if (now) return 0;
+	const quantity = singular ? 1 : parseTimeAmount(amount!);
+	const unitName = (singular?.slice(2) ?? unit!).toLowerCase();
+	const offset = quantity * TIME_UNITS_MS[unitName]!;
+	return Number.isSafeInteger(offset) && offset > 0 ? offset : undefined;
 }
 
 export type LaporResult =
 	| { ok: true; beachLocation: string; likCodes: string[] }
 	| { ok: false; missing: "location" | "signs"; clarification?: string };
 
-export function parseLaporCommand(text: string): LaporResult {
-	const location = matchReportBeach(text);
-	if (!location) {
-		return { ok: false, missing: "location" };
-	}
-
+export function parseLaporDetails(text: string): { beachLocation: string | null; likCodes: string[]; clarification?: string } {
+	const beachLocation = matchReportBeach(text);
 	// Explicit codes are authoritative, so prose cannot add an unrelated sign.
 	const explicitCodes = [...text.normalize("NFKC").toLowerCase().matchAll(/\bwn-\d+\b/g)].map((match) => match[0]);
 	if (explicitCodes.length) {
 		const assessment = assessSignCodes(explicitCodes);
-		if (!assessment) return { ok: false, missing: "signs" };
-		return { ok: true, beachLocation: location, likCodes: [...assessment.rankedCodes, ...assessment.unrankedCodes] };
+		return { beachLocation, likCodes: assessment ? [...assessment.rankedCodes, ...assessment.unrankedCodes] : [] };
 	}
 
 	const { codes: likCodes, clarification } = matchReportObservations(text);
-	if (clarification) return { ok: false, missing: "signs", clarification };
-	if (likCodes.length === 0) {
-		return { ok: false, missing: "signs" };
-	}
+	return { beachLocation, likCodes, ...(clarification && { clarification }) };
+}
 
-	return { ok: true, beachLocation: location, likCodes };
+export function parseLaporCommand(text: string): LaporResult {
+	const { beachLocation, likCodes, clarification } = parseLaporDetails(text);
+	if (!beachLocation) return { ok: false, missing: "location" };
+	if (!likCodes.length) return { ok: false, missing: "signs", ...(clarification && { clarification }) };
+	return { ok: true, beachLocation, likCodes };
 }
 
 export function parsePeringatanCommand(text: string): string | null {

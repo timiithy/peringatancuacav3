@@ -124,14 +124,14 @@ export function createPilotHandler({ legacy, getConfig, fetchImpl = fetch, logge
       let reply;
       if (fullReport && !submissionMode) {
         const { previewReport } = await import('./report-preview.mjs');
-        reply = previewReport(clean);
+        reply = previewReport(clean).replace(/^\[UJI STAGING[^\]\r\n]*\]/i, 'Pratinjau');
       } else {
         if (submissionMode && (typeof originalId !== 'string' || !originalId.trim() || originalId.length > 256)) {
           if (!typedCommand) throw new Error('missing_provider_identity');
-          reply = '[UJI STAGING] Identitas pesan asli belum tersedia. Laporan ini belum dikirim.';
+          reply = 'Identitas pesan asli belum tersedia. Laporan ini belum dikirim.';
         } else if (submissionMode && !await deliveryIsolated(fetchImpl, config)) {
           if (!typedCommand) throw new Error('staging_isolation_unavailable');
-          reply = '[UJI STAGING] Layanan pelaporan uji belum siap. Laporan ini belum dikirim.';
+          reply = 'Layanan pelaporan sedang tidak tersedia. Laporan ini belum dikirim.';
         }
         if (!reply) {
           const response = await fetchImpl(config.backendUrl, {
@@ -152,7 +152,7 @@ export function createPilotHandler({ legacy, getConfig, fetchImpl = fetch, logge
             return;
           }
           if (typeof result.reply !== 'string' || !result.reply.trim()) throw new Error('backend_reply');
-          reply = (submissionMode ? '[UJI STAGING]\n\n' : '[UJI STAGING — bukan laporan atau peringatan baru]\n\n') + result.reply;
+          reply = submissionMode ? result.reply : `Pratinjau\n\n${result.reply}`;
         }
       }
       const response = await fetchImpl(config.gatewayUrl.replace(/\/$/, '') + '/tools/invoke', {

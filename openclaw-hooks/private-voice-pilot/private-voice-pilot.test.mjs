@@ -62,7 +62,7 @@ test('sends raw transcript once with its original metadata and delivers the back
   assert.deepEqual(requests.map((request) => request.pathname), ['/api/health', '/api/openclaw/webhook', '/tools/invoke']);
   assert.deepEqual(requests[1].body, { direction: 'incoming', from: sender, senderId: sender, chatId: sender,
     text: transcript, messageId: 'voice-1', timestamp: originalTimestamp, inputSource: 'voice', replyMode: 'inline' });
-  assert.equal(requests[2].body.args.message, '[UJI STAGING]\n\nPerintah belum jelas.');
+  assert.equal(requests[2].body.args.message, 'Perintah belum jelas.');
   const key = createHash('sha256').update(JSON.stringify([sender, 'voice-1'])).digest('hex');
   const receipt = JSON.parse(readFileSync(join(config.receiptsDirectory, `${key}.json`), 'utf8'));
   assert.equal(receipt.command, 'clarify');
@@ -86,6 +86,7 @@ test('an explicit caption and its transcript share the provider receipt', async 
   ]);
   assert.equal(requests.filter((request) => request.pathname === '/api/openclaw/webhook').length, 1);
   assert.equal(requests[1].body.inputSource, undefined);
+  assert.equal(requests[2].body.args.message, 'Laporan tercatat.');
 });
 
 test('typed private messages reach the shared backend recognition', async (t) => {
@@ -116,6 +117,14 @@ test('a backend without voice support or complete delivery isolation gets no tra
     await handler(event('transcribed', 'blocked', { transcript: 'Lapor, ombak besar di Lampuuk sekarang.' }));
     assert.deepEqual(requests.map((request) => request.pathname), ['/api/health']);
   }
+});
+
+test('an unavailable reporting service sends a plain failure reply for a typed command', async (t) => {
+  const health = { ...privateHealth, delivery: { ...privateHealth.delivery, sse: true } };
+  const { handler, requests } = fixture(t, { health });
+  await handler(event('received', 'typed-blocked', { content: '!lapor Wn-4 di Lampuuk sekarang', mediaType: undefined }));
+  assert.deepEqual(requests.map((request) => request.pathname), ['/api/health', '/tools/invoke']);
+  assert.equal(requests[1].body.args.message, 'Layanan pelaporan sedang tidak tersedia. Laporan ini belum dikirim.');
 });
 
 test('an unconfirmed WhatsApp send retains the receipt for review across restarts', async (t) => {

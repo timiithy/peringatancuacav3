@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { matchWhatsAppCommand, parseLaporCommand, parsePeringatanCommand, voiceSaysNow } from "./whatsapp-commands";
+import { matchWhatsAppCommand, parseLaporCommand, parsePeringatanCommand, relativeObservationOffsetMs } from "./whatsapp-commands";
 
 test("normalizes a spoken command before classifying it and preserves clause boundaries", () => {
 	expect(matchWhatsAppCommand(" Ｈａｌｏ,   ＬＡＰＯＲ？ Tidak ada ombak besar.\r\nPetir di Lampuuk sekarang.", true)).toEqual({
@@ -20,11 +20,48 @@ test("near commands can clarify grounded input without reading ordinary speech a
 	expect(matchWhatsAppCommand("Apakah kamu sudah lapor?", true)).toBeNull();
 });
 
-test("spoken observation time requires an unqualified sekarang", () => {
-	expect(voiceSaysNow("ombak besar di Lampuuk waktu sekarang.")).toBe(true);
-	expect(voiceSaysNow("ombak besar tadi di Lampuuk sekarang.")).toBe(false);
-	expect(voiceSaysNow("ombak besar dua menit sebelum sekarang.")).toBe(false);
-	expect(voiceSaysNow("ombak besar di Lampuuk, bukan sekarang.")).toBe(false);
+test("clarifies a near command when Whisper also changes the wave phrase and joins the location words", () => {
+	const transcript = "Lahor, omok besar dipantai sama sekarang.";
+	const result = matchWhatsAppCommand(transcript, true);
+	expect(result?.command).toBe("clarify");
+	expect(parseLaporCommand(result!.body)).toEqual({ ok: true, beachLocation: "pantai_samas", likCodes: ["Wn-4"] });
+	expect(matchWhatsAppCommand("Lahor, tidak ada omok besar dipantai sama sekarang.", true)).toBeNull();
+	expect(parseLaporCommand("!lapor omok dipantai sama sekarang.")).toEqual({ ok: false, missing: "signs" });
+});
+
+test.each([
+	["ombak besar di Lampuuk", 0],
+	["awan turun lalu bergumpal di Lampuuk", 0],
+	["ombak besar di Lampuuk waktu sekarang.", 0],
+	["sekarang ombak besar di Lampuuk.", 0],
+	["ombak besar, di Lampuuk sekarang ya.", 0],
+	["ombak besar di Lampuuk 1 jam yang lalu", 3_600_000],
+	["satu jam yang lalu, ombak besar di Lampuuk", 3_600_000],
+	["samas Wn-4, sejam yang lalu", 3_600_000],
+	["ombak besar di Lampuuk tadi sekitar 15 menit lalu", 900_000],
+	["ombak besar di Lampuuk empat puluh lima menit yang lalu", 2_700_000],
+	["ombak besar di Lampuuk dua belas menit yang lalu", 720_000],
+	["ombak besar di Lampuuk setengah jam yang lalu", 1_800_000],
+])("recognizes the observation time in %s", (report, offset) => {
+	expect(relativeObservationOffsetMs(report)).toBe(offset);
+});
+
+test.each([
+	"ombak besar di Lampuuk kemarin.",
+	"ombak besar di Lampuuk 14:30.",
+	"ombak besar tadi di Lampuuk sekarang.",
+	"ombak besar dua menit sebelum sekarang.",
+	"ombak besar di Lampuuk, bukan sekarang.",
+	"ombak besar di Lampuuk, bukan 1 jam yang lalu.",
+	"ombak besar di Lampuuk 1 jam 30 menit yang lalu.",
+	"ombak besar di Lampuuk 1,5 jam yang lalu.",
+	"ombak besar di Lampuuk seratus lima menit yang lalu.",
+	"ombak besar di Lampuuk 1 jam lalu atau 20 menit lalu.",
+	"ombak besar di Lampuuk 15 sampai 45 menit yang lalu.",
+	"ombak besar di Lampuuk. Saya tiba di rumah sekarang.",
+	"ombak besar di Lampuuk dan saya tiba di rumah 15 menit yang lalu.",
+])("keeps observation time uncertain for %s", (report) => {
+	expect(relativeObservationOffsetMs(report)).toBeUndefined();
 });
 
 test.each(Array.from({ length: 17 }, (_, i) => i + 1))(

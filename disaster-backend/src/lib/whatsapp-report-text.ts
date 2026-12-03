@@ -2,7 +2,7 @@ import { BEACH_REGISTRY, type BeachLocation } from "../types";
 import type { SignCode } from "./strong-wind-signs";
 
 const BEACH_VARIANTS: Record<BeachLocation, readonly string[]> = {
-	pantai_lampuuk: ["bantai lampu", "lampuk", "lampu uk"],
+	pantai_lampuuk: ["bantai lampu", "lampuk", "lampu uk", "lampu", "lampo", "lampok"],
 	pantai_lhoknga: ["lok ngah", "lo ngak", "rangah", "lhok nga"],
 	pantai_ulee_lheue: ["ulhee", "ule le ue", "uleh leue", "ule lheue", "ulee lheu", "uleelheue"],
 	pantai_depok: ["de pok"],
@@ -119,6 +119,7 @@ const LIK_LABELS: Record<SignCode, SignVocabulary> = {
 
 // These Whisper substitutions are meaningful only as part of a weather phrase.
 const TRANSCRIPT_WORD_VARIANTS = new Map([
+	["ombak", ["omok"]],
 	["gelombang", ["glombang", "belum bang"]],
 	["awan", ["awal"]],
 	["angin", ["amin"]],
@@ -169,7 +170,7 @@ const BEACH_NAMES = BEACH_REGISTRY.map(({ slug, name }) => {
 });
 
 export function matchReportBeach(text: string): BeachLocation | null {
-	const tokens = words(reportBody(text));
+	const tokens = words(reportBody(text).replace(/\b(di|ke|dari)(pantai)\b/g, "$1 $2"));
 	const matches = new Set<BeachLocation>();
 	const exactSpans: Span[] = [];
 	for (let start = 0; start < tokens.length; start++) {
