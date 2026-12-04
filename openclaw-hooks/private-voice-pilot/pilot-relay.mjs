@@ -133,7 +133,8 @@ export function createPilotHandler({ legacy, getConfig, fetchImpl = fetch, logge
     const clean = voice ? '' : original.normalize('NFKC').replace(/@\d+\s*/g, '').trim();
     // Keep explicit typed captions eligible without claiming ordinary audio placeholders.
     const typedCommand = /^!(lapor|peringatan)\b/i.exec(clean)?.[1]?.toLowerCase();
-    if (!typedCommand && (!submissionMode || audioCaption)) return;
+    const naturalWarningQuery = /\b(?:peringatan|status|kondisi)\b/i.test(clean);
+    if (!typedCommand && !naturalWarningQuery && (!submissionMode || audioCaption)) return;
     const originalId = ctx.messageId || meta.messageId;
     const timestamp = ctx.timestamp;
     const identity = typeof originalId === 'string' && originalId.trim()

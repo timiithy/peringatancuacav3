@@ -28,7 +28,7 @@ PREVIOUS_MODULES = {
     "voice-adapter.mjs": "6e0579105063cfd8a12510ec1ce7a2689830c191682aab3fba93efe43824e0e1",
 }
 GROUP_MODULES = {
-    "pilot-relay.mjs": "0167b4dd45cddba4be260723f130f82e89d5deb655e6fcf0706b51da7083da4c",
+    "pilot-relay.mjs": "68209d4ebbce4974135b5527f143f3c96801ebf3c853473a5aa045a35e8ff3e9",
     "voice-adapter.mjs": "5a0f1e196b5cef3c221c51b3913cd3348b87db840e22de2aa6b852f22b7e3dbe",
 }
 RECEIVER_RELATIVE = Path("extensions/whatsapp/dist/monitor-CmK0ER1u.js")
