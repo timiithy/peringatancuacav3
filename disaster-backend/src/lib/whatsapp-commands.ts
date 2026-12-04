@@ -18,7 +18,7 @@ const COMMANDS = ["lapor", "peringatan"] as const;
 const REPORT_INTENT_PREFIX = /^(?:(?:aku|saya|kami|kita)\s+)?(?:(?:mau|ingin|mohon|hendak|minta|izin|ijin)\s+)?/;
 const VOICE_WARNING = /^!?peringatan(?![\p{L}\p{N}_])/u;
 const TYPED_WARNING = /^!peringatan(?![\p{L}\p{N}_])/u;
-const NATURAL_WARNING = /^(?:(?:aku|saya|kami|kita)\s+)?(?:(?:bagaimana|gimana|apa|apakah|adakah)\s+)?(?:(?:ada|mau|ingin|tolong|bisa|boleh)\s+)?(?:(?:cek|lihat|cari|tahu|mengetahui|minta)\s+)?(?:(?:info(?:rmasi)?|status)\s+)?(?:peringatan|kondisi)\b/u;
+const NATURAL_WARNING = /^(?:(?:aku|saya|kami|kita)\s+)?(?:(?:bagaimana|gimana|apa|apakah|adakah)\s+)?(?:(?:ada|mau|ingin|tolong|bisa|boleh)\s+)?(?:(?:cek|lihat|liat|cari|tahu|mengetahui|minta)\s+)?(?:(?:info(?:rmasi)?|status)\s+)?(?:peringatan|kondisi)\b/u;
 const OBSERVATION_CUE = /\b(?:melihat|lihat|menyaksikan|mengamati|mendengar|dengar|merasakan|terlihat|kelihatan|tampak|nampak|terdengar|kedengaran|terasa|terpantau|teramati|ada|terjadi)\b/;
 const OBSERVATION_LEAD = /^(?:(?:aku|saya|kami|kita|gue|gua|gw|tadi|barusan|kemarin|sekarang|baru|saja|sempat|sedang|lagi|langsung)\b\s*)*$/;
 const LOCATION_LEAD = /^(?:di|dekat|sekitar|pantai|bantai)\b/;
@@ -31,7 +31,8 @@ export function isObservationStatement(text: string): boolean {
 
 export function normalizeWhatsAppText(raw: string): string {
 	return raw.normalize("NFKC").toLowerCase().replace(/\r\n?/g, "\n")
-		.replace(/[^\S\n]+/g, " ").replace(/@\d+ */g, "").trim();
+		.replace(/[^\S\n]+/g, " ").replace(/^@\+?[\p{L}\p{N}_]+\s*/u, "")
+		.replace(/@\d+ */g, "").trim();
 }
 
 function afterCommand(text: string, length: number): string {
@@ -59,7 +60,7 @@ export function matchWhatsAppCommand(raw: string, voice: boolean): CommandMatch 
 	if (report) return { command: "lapor", body: afterCommand(text, report[0].length), normalizedText };
 	const warning = text.match(voice ? VOICE_WARNING : TYPED_WARNING);
 	if (warning) return { command: "peringatan", body: afterCommand(text, warning[0].length), normalizedText };
-	if (NATURAL_WARNING.test(text) && matchReportBeach(text)) {
+	if (NATURAL_WARNING.test(text)) {
 		return { command: "peringatan", body: text, normalizedText };
 	}
 	const conversationalReport = parseConversationalObservation(text);

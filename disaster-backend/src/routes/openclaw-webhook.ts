@@ -266,7 +266,6 @@ async function submitLapor(report: ReportDetails, input: ReportInput, chatId: st
 
 async function handlePeringatan(text: string): Promise<string> {
 	const beachFilter = parsePeringatanCommand(text);
-	if (!beachFilter && text) return getMissingLocationMessage();
 
 	try {
 		const replies = await listActiveWhatsAppWarnings(beachFilter);
