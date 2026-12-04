@@ -203,6 +203,9 @@ async function startLapor(
 	}
 
 	if (draftKey) await redis.del(draftKey);
+	if (!beachLocation && clarifications.length) {
+		return `${getMissingLocationMessage()} ${clarifications.join(" ")} Kirim ulang laporan dengan detailnya.`;
+	}
 	return `${question} Kirim ulang laporan dengan detailnya.`;
 }
 
