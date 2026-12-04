@@ -15,7 +15,7 @@ const LIK_LABELS: Record<SignCode, SignVocabulary> = {
 	"Wn-1": {
 		label: "Awan turun",
 		variants: [
-			"awan merendah", "awan turun ke bawah", "awan tampak turun", "gumpalan awan turun",
+			"awan merendah", "awan turun ke bawah", "awan tampak turun", "awan bergerak turun", "gumpalan awan turun",
 			"awan turun bergerombol", "awan turun dan membentuk gumpalan", "awan turun dan bergumpal",
 			"awan turun lalu bergumpal",
 		],
