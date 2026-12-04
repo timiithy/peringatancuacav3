@@ -38,6 +38,7 @@ type OpenClawWebhookEvent = {
 
 const EXPERIMENT_ID_REGEX = /\[([A-Z0-9-]+)\]/;
 const REPORT_FAILURE = "Laporan belum dapat dikonfirmasi karena pemrosesan gagal. Silakan coba kirim lagi.";
+const REPORT_RATE_LIMITED = "Terlalu banyak laporan dalam waktu singkat. Silakan tunggu sebentar sebelum mengirim lagi.";
 const STATUS_FAILURE = "Info peringatan belum dapat diambil. Silakan coba lagi.";
 const COMMAND_CLARIFICATION = "Perintah belum jelas. Mulai ulang pesan dengan Lapor untuk mencatat pengamatan, atau Peringatan untuk melihat peringatan aktif.";
 const DRAFT_TTL_SECONDS = 5 * 60;
@@ -235,6 +236,7 @@ async function submitLapor(report: ReportDetails, input: ReportInput, chatId: st
 				"x-whatsapp-reply-chat": chatId,
 			}, signal: AbortSignal.timeout(40_000) },
 		);
+		if (res.status === 429) return REPORT_RATE_LIMITED;
 		if (!res.ok) return REPORT_FAILURE;
 		const data = await res.json() as SubmissionReceipt | null;
 		if (data?.ok !== true || typeof data.reportId !== "string" || !data.reportId.trim()) return REPORT_FAILURE;
@@ -375,7 +377,8 @@ route.post("/openclaw/webhook", gatewayAuth, async (c) => {
 
 			const quoted = quoteReply(text, reply);
 			try {
-				if (key && !await finishCommand(key, token, replyTarget, quoted, inline, answer, reply !== REPORT_FAILURE)) {
+				const succeeded = reply !== REPORT_FAILURE && reply !== REPORT_RATE_LIMITED;
+				if (key && !await finishCommand(key, token, replyTarget, quoted, inline, answer, succeeded)) {
 					return c.json({ ...handled, duplicate: true });
 				}
 				if (!key && !inline) await sendOpenClawReply(replyTarget, quoted);

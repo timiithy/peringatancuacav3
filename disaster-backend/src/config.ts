@@ -40,7 +40,7 @@ export const BEACH_THRESHOLDS: Record<string, number> = {
 export const ACTIVE_WARNING_TTL_SECONDS = Number(process.env.ACTIVE_WARNING_TTL_SECONDS ?? 12 * 60 * 60); // 12 hours
 
 // Anonymous flood guard for /report (no auth required): max requests per IP per window.
-export const REPORT_RATE_LIMIT_MAX = Number(process.env.REPORT_RATE_LIMIT_MAX ?? 15);
+export const REPORT_RATE_LIMIT_MAX = Number(process.env.REPORT_RATE_LIMIT_MAX ?? 5);
 export const REPORT_RATE_LIMIT_WINDOW_SECONDS = Number(process.env.REPORT_RATE_LIMIT_WINDOW_SECONDS ?? 60);
 export const PUSH_SUBSCRIPTIONS_HASH = process.env.PUSH_SUBSCRIPTIONS_HASH ?? "alerts:push:subscriptions";
 export const ENABLE_SSE_DELIVERY = parseBoolEnv(process.env.ENABLE_SSE_DELIVERY, true);
