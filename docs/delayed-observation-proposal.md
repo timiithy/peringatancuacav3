@@ -12,7 +12,7 @@ A nonnegative observation age of at most LIVE_OBSERVATION_WINDOW_MS is ACCEPTED_
 
 Live contributions use observedAt scores in reports:observed:v1:<beach>:<code>. This namespace deliberately excludes old arrival-time contributions. Counts remove scores older than the live window and exclude future scores. The active-count endpoint uses the same window and namespace. The legacy REPORT_WINDOW_MS setting no longer controls these live counts. Existing warning lifetime remains unchanged; history/uncertain reports do not extend it.
 
-WhatsApp webhook payloads may include messageId, timestamp (original message creation time), and observedAt. Timestamp alone never proves observation time. Users can explicitly include waktu=2026-10-15T08:00:00+07:00 in a command. The simpler waktu=sekarang uses the original message timestamp only when the gateway supplies it; webhook arrival is never used as a fallback. Missing original time or explicit observation time yields historical/time-uncertain acknowledgement with instructions. The inactive inbound bridge polling functions remain inactive; the gateway hook must forward original metadata for this shorthand to work.
+WhatsApp webhook payloads may include `messageId`, `timestamp` (original message creation time), and `observedAt`. Typed and voice reports use the original message time when the reporter omits the observation time or says `sekarang`. A phrase such as `1 jam yang lalu` subtracts one hour from the same timestamp. Relative phrases support seconds, minutes, hours, and days. The explicit `waktu=sekarang` and `waktu=2026-10-15T08:00:00+07:00` formats also work. An unclear time or an unavailable message timestamp needed to compute the time produces a history acknowledgement that asks for the time. The freshness window applies to the computed observation time.
 
 The reports:sync stream records disposition, observedAt, original receipt/creation times, observationAgeMs, syncDelayMs, clockQuality/reason and acknowledgement processing timestamps. Raw receipt metadata and final acknowledgement are persisted together with the report. Responses expose disposition and timing; the web queue treats archived/uncertain successes as received and stops retrying them. Its Indonesian receipt text explains whether a new observation is needed.
 
@@ -42,7 +42,7 @@ A sign observed at 08:00 and received at 08:08 contributes until 08:30, not unti
 
 ## WhatsApp without unified ingestion
 
-Both endpoints call the same freshness policy independently without merging ingestion. The webhook now propagates original message timestamps, IDs and explicit observation times when supplied. A message's original timestamp is submission time, not proof of observation time unless the user explicitly states that the observation happened when composing it (waktu=sekarang). Without observation time, the report is acknowledged as uncertain history and the reply asks for a new report with a time; receipt at the webhook never makes a report fresh.
+Both endpoints call the same freshness policy independently. The webhook propagates original message timestamps, IDs, and explicit observation times when supplied. A recognized relative time uses the original message timestamp as its reference. Without an observation time, the backend saves the report as uncertain history and asks for a new report with a time.
 
 ## Warning lifetime
 

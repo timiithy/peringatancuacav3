@@ -21,6 +21,7 @@ __pycache__/
 .env.development
 .env.production
 .env.test
+deploy/staging/compose.override.yaml
 
 # IDE
 .vscode/

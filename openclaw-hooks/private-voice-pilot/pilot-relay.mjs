@@ -4,10 +4,34 @@ import { createHash, randomUUID } from 'node:crypto';
 
 export function personalId(value) {
   if (typeof value !== 'string') return null;
-  const text = value.trim().toLowerCase();
+  const text = value.trim().toLowerCase().replace(/^whatsapp:/, '');
   if (/^\+?[1-9]\d{6,19}$/.test(text)) return text.replace(/^\+/, '') + '@s.whatsapp.net';
   const match = text.match(/^(\d{7,20})(?::\d+)?@(s\.whatsapp\.net|c\.us|lid)$/);
   return match ? `${match[1]}@${match[2] === 'c.us' ? 's.whatsapp.net' : match[2]}` : null;
+}
+
+export function groupId(value) {
+  if (typeof value !== 'string') return null;
+  const text = value.trim().toLowerCase().replace(/^whatsapp:/, '');
+  return /^\d{5,30}(?:-\d{5,20})?@g\.us$/.test(text) ? text : null;
+}
+
+export function groupChat(event) {
+  const context = event.context ?? {};
+  const meta = context.metadata ?? {};
+  const session = typeof event.sessionKey === 'string' ? event.sessionKey : '';
+  const sessionGroup = session.split(':group:')[1];
+  const addresses = [context.groupId, context.conversationId, context.chatId, context.from, meta.groupId, meta.chatId, sessionGroup];
+  const ids = [...new Set(addresses.map(groupId).filter(Boolean))];
+  const isGroup = context.isGroup === true || meta.isGroup === true || event.isGroup === true
+    || Boolean(context.groupId || meta.groupId || session.includes(':group:'))
+    || addresses.some(value => typeof value === 'string' && /@g\.us|:group:/i.test(value));
+  return { isGroup, ids, id: ids.length === 1 ? ids[0] : null };
+}
+
+export function relayMessageKey(pilot, identity, group) {
+  const scope = group ? [group, pilot, identity] : [pilot, identity];
+  return createHash('sha256').update(JSON.stringify(scope)).digest('hex');
 }
 
 export function receiptId(body) {
@@ -78,7 +102,10 @@ export function createPilotHandler({ legacy, getConfig, fetchImpl = fetch, logge
     let config;
     try { config = getConfig(); }
     catch { logger.error('[staging-pilot] configuration unavailable; forwarding paused'); return; }
-    if (config.enabled !== true) return legacy(event);
+    const chat = groupChat(event);
+    const selectedGroup = groupId(config.testGroupId);
+    const testGroup = selectedGroup !== null && chat.ids.includes(selectedGroup);
+    if (config.enabled !== true) return testGroup ? undefined : legacy(event);
     const submissionMode = config.readOnlyPilot === false && config.stagingSubmissionPilot === true
       && config.requireDeliveryIsolation === true;
     if ((config.readOnlyPilot !== true && !submissionMode) || !personalId(config.pilotPhone)) {
@@ -88,27 +115,32 @@ export function createPilotHandler({ legacy, getConfig, fetchImpl = fetch, logge
     const meta = ctx.metadata || {};
     if (event.type !== 'message' || event.action !== 'received'
         || !String(ctx.channelId || '').toLowerCase().includes('whatsapp')
-        || (ctx.accountId && ctx.accountId !== 'default')) return legacy(event);
-    const identifiers = [ctx.conversationId, ctx.chatId, event.sessionKey, meta.chatId];
-    if (identifiers.some(value => typeof value === 'string' && (value.includes('@g.us') || value.includes(':group:')))
-        || ctx.isGroup === true || meta.isGroup === true) return legacy(event);
+        || (ctx.accountId && ctx.accountId !== 'default')) return testGroup ? undefined : legacy(event);
+    if (chat.isGroup && !testGroup) return legacy(event);
+    if (testGroup && (!submissionMode || chat.id !== selectedGroup)) return;
     if (meta.fromMe === true || ctx.fromMe === true) return;
     const senders = [meta.senderE164, meta.senderId, ctx.senderId, ctx.from].map(personalId).filter(Boolean);
     const pilot = personalId(config.pilotPhone);
-    if (!senders.includes(pilot)) return legacy(event);
+    if (!senders.includes(pilot)) return testGroup ? undefined : legacy(event);
+    const replyChat = chat.id ?? pilot;
 
-    const original = typeof ctx.content === 'string' ? ctx.content : '';
+    const mentionRequired = testGroup && !voice && config.requireGroupTextMention === true;
+    if (mentionRequired && (audioCaption || meta.samudraBotMentioned !== true)) return;
+
+    const content = typeof ctx.content === 'string' ? ctx.content : '';
+    const original = mentionRequired ? content.replace(/@\+?\d+(?![\p{L}\p{N}_])/gu, '').trim() : content;
     if (!original.trim() || (voice && !submissionMode)) return;
     const clean = voice ? '' : original.normalize('NFKC').replace(/@\d+\s*/g, '').trim();
     // Keep explicit typed captions eligible without claiming ordinary audio placeholders.
     const typedCommand = /^!(lapor|peringatan)\b/i.exec(clean)?.[1]?.toLowerCase();
-    if (!typedCommand && (!submissionMode || audioCaption)) return;
+    const naturalWarningQuery = /\b(?:peringatan|status|kondisi)\b/i.test(clean);
+    if (!typedCommand && !naturalWarningQuery && (!submissionMode || audioCaption)) return;
     const originalId = ctx.messageId || meta.messageId;
     const timestamp = ctx.timestamp;
     const identity = typeof originalId === 'string' && originalId.trim()
       ? originalId : timestampIdentity(timestamp) ? JSON.stringify([timestamp, original]) : null;
     if (!identity) { logger.error('[staging-pilot] message identity unavailable; no forwarding'); return; }
-    const key = createHash('sha256').update(JSON.stringify([pilot, identity])).digest('hex');
+    const key = relayMessageKey(pilot, identity, chat.id);
     const fullReport = typedCommand === 'lapor' && !/^!lapor\s*$/i.test(clean);
     let command = typedCommand ?? null;
     let submissionRequested = false;
@@ -124,20 +156,20 @@ export function createPilotHandler({ legacy, getConfig, fetchImpl = fetch, logge
       let reply;
       if (fullReport && !submissionMode) {
         const { previewReport } = await import('./report-preview.mjs');
-        reply = previewReport(clean);
+        reply = previewReport(clean).replace(/^\[UJI STAGING[^\]\r\n]*\]/i, 'Pratinjau');
       } else {
         if (submissionMode && (typeof originalId !== 'string' || !originalId.trim() || originalId.length > 256)) {
           if (!typedCommand) throw new Error('missing_provider_identity');
-          reply = '[UJI STAGING] Identitas pesan asli belum tersedia. Laporan ini belum dikirim.';
+          reply = 'Identitas pesan asli belum tersedia. Laporan ini belum dikirim.';
         } else if (submissionMode && !await deliveryIsolated(fetchImpl, config)) {
           if (!typedCommand) throw new Error('staging_isolation_unavailable');
-          reply = '[UJI STAGING] Layanan pelaporan uji belum siap. Laporan ini belum dikirim.';
+          reply = 'Layanan pelaporan sedang tidak tersedia. Laporan ini belum dikirim.';
         }
         if (!reply) {
           const response = await fetchImpl(config.backendUrl, {
             method: 'POST',
             headers: { 'content-type': 'application/json', authorization: `Bearer ${config.backendToken}` },
-            body: JSON.stringify({ direction: 'incoming', from: pilot, senderId: pilot, chatId: pilot,
+            body: JSON.stringify({ direction: 'incoming', from: pilot, senderId: pilot, chatId: replyChat,
               text: original, ...(originalId && { messageId: originalId }),
               ...(timestamp !== undefined && { timestamp }), ...(voice && { inputSource: 'voice' }), replyMode: 'inline' }),
             signal: AbortSignal.timeout(submissionMode ? 45000 : 15000),
@@ -152,13 +184,13 @@ export function createPilotHandler({ legacy, getConfig, fetchImpl = fetch, logge
             return;
           }
           if (typeof result.reply !== 'string' || !result.reply.trim()) throw new Error('backend_reply');
-          reply = (submissionMode ? '[UJI STAGING]\n\n' : '[UJI STAGING — bukan laporan atau peringatan baru]\n\n') + result.reply;
+          reply = submissionMode ? result.reply : `Pratinjau\n\n${result.reply}`;
         }
       }
       const response = await fetchImpl(config.gatewayUrl.replace(/\/$/, '') + '/tools/invoke', {
         method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${config.gatewayToken}` },
         body: JSON.stringify({ tool: 'message', sessionKey: 'main', idempotencyKey: `samudra-pilot-${key}`,
-          args: { action: 'send', channel: 'whatsapp', accountId: 'default', target: config.pilotPhone, message: reply } }),
+          args: { action: 'send', channel: 'whatsapp', accountId: 'default', target: chat.id ?? config.pilotPhone, message: reply } }),
         signal: AbortSignal.timeout(20000),
       });
       if (!response.ok) throw new Error('gateway_http');

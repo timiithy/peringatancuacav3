@@ -1,17 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { personalId } from './pilot-relay.mjs';
+import { groupChat, groupId, personalId, relayMessageKey } from './pilot-relay.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const identity = value => typeof value === 'string' && value.trim() && value.length <= 256 ? value : null;
-const address = value => personalId(typeof value === 'string' ? value.replace(/^whatsapp:/i, '') : value);
-const group = event => {
-  const c = event.context || {}, m = c.metadata || {};
-  return c.isGroup === true || m.isGroup === true || Boolean(c.groupId)
-    || [event.sessionKey, c.conversationId, c.chatId, c.from, m.chatId]
-      .some(value => typeof value === 'string' && (value.includes('@g.us') || value.includes(':group:')));
-};
 const list = value => Array.isArray(value) ? value : [];
 const audio = c => [c.mediaType, ...list(c.mediaTypes), c.metadata?.mediaType,
   ...list(c.metadata?.mediaTypes), ...list(c.media).map(item => item?.contentType || item?.kind)]
@@ -60,15 +53,17 @@ export function createVoiceHandler({ typedHandler, getConfig, voiceDirectory,
     if (!active(config)) return event.action === 'received' ? typedHandler(event) : undefined;
     const c = event.context || {}, m = c.metadata || {};
     const pilot = personalId(config.pilotPhone);
-    const senders = [c.from, c.senderId, m.senderE164, m.senderId].map(address).filter(Boolean);
+    const senders = [c.from, c.senderId, m.senderE164, m.senderId].map(personalId).filter(Boolean);
+    const chat = groupChat(event);
+    const eligibleChat = !chat.isGroup || (chat.id !== null && chat.id === groupId(config.testGroupId));
     const eligible = String(c.channelId || '').toLowerCase() === 'whatsapp'
-      && !group(event) && c.fromMe !== true && m.fromMe !== true
+      && eligibleChat && c.fromMe !== true && m.fromMe !== true
       && (!c.accountId || c.accountId === 'default') && (event.action === 'transcribed' || senders.includes(pilot));
     if (!eligible) return event.action === 'received' ? typedHandler(event) : undefined;
     const messageId = identity(c.messageId || m.messageId);
     const sessionKey = identity(event.sessionKey);
     if (!messageId || !sessionKey) return event.action === 'received' ? typedHandler(event) : undefined;
-    const key = hash(JSON.stringify([pilot, messageId]));
+    const key = relayMessageKey(pilot, messageId, chat.id);
     let store;
     try { store = storeFactory(voiceDirectory); }
     catch { logger.error('[voice-pilot] context storage unavailable'); return event.action === 'received' ? typedHandler(event) : undefined; }
@@ -78,6 +73,7 @@ export function createVoiceHandler({ typedHandler, getConfig, voiceDirectory,
         const record = { version: 4, messageId, sessionKey, pilot, accountId: 'default',
           from: c.from, senderId: m.senderId || c.senderId, senderE164: m.senderE164,
           conversationId: c.conversationId, audio: audio(c),
+          ...(chat.id && { groupId: chat.id }),
           ...(c.timestamp !== undefined && { timestamp: c.timestamp }) };
         store.remember(key, record);
       } catch { logger.error('[voice-pilot] original context not retained; voice forwarding will require review'); }
@@ -90,12 +86,12 @@ export function createVoiceHandler({ typedHandler, getConfig, voiceDirectory,
     try { record = store.read(key); }
     catch { logger.error('[voice-pilot] original context unreadable'); return; }
     if (!record || record.version !== 4 || record.messageId !== messageId || record.pilot !== pilot
-        || record.accountId !== 'default' || record.sessionKey !== sessionKey
+        || record.accountId !== 'default' || record.sessionKey !== sessionKey || (record.groupId ?? null) !== chat.id
         || (record.conversationId && c.conversationId && record.conversationId !== c.conversationId)
         || !(record.audio || audio(c))) {
       logger.error('[voice-pilot] transcript lacks matching original private audio context'); return;
     }
-    const originalAddresses = [record.from, record.senderId, record.senderE164].map(address).filter(Boolean);
+    const originalAddresses = [record.from, record.senderId, record.senderE164].map(personalId).filter(Boolean);
     if (!senders.some(sender => sender === pilot || originalAddresses.includes(sender))) {
       logger.error('[voice-pilot] transcript sender does not match the original private sender'); return;
     }
@@ -110,6 +106,7 @@ export function createVoiceHandler({ typedHandler, getConfig, voiceDirectory,
     return typedHandler({ type: 'message', action: 'received', sessionKey: record.sessionKey,
       context: { channelId: 'whatsapp', accountId: 'default', from: record.from,
         messageId: record.messageId, content: transcript, conversationId: record.conversationId,
+        ...(record.groupId && { groupId: record.groupId, isGroup: true }),
         ...(record.timestamp !== undefined && { timestamp: record.timestamp }),
         metadata: { senderId: record.senderId, senderE164: record.senderE164 } } }, { voice: true });
   };

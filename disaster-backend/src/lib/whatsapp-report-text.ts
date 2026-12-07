@@ -2,7 +2,7 @@ import { BEACH_REGISTRY, type BeachLocation } from "../types";
 import type { SignCode } from "./strong-wind-signs";
 
 const BEACH_VARIANTS: Record<BeachLocation, readonly string[]> = {
-	pantai_lampuuk: ["bantai lampu", "lampuk", "lampu uk"],
+	pantai_lampuuk: ["bantai lampu", "lampuk", "lampu uk", "lampu", "lampo", "lampok"],
 	pantai_lhoknga: ["lok ngah", "lo ngak", "rangah", "lhok nga"],
 	pantai_ulee_lheue: ["ulhee", "ule le ue", "uleh leue", "ule lheue", "ulee lheu", "uleelheue"],
 	pantai_depok: ["de pok"],
@@ -15,7 +15,7 @@ const LIK_LABELS: Record<SignCode, SignVocabulary> = {
 	"Wn-1": {
 		label: "Awan turun",
 		variants: [
-			"awan merendah", "awan turun ke bawah", "awan tampak turun", "gumpalan awan turun",
+			"awan merendah", "awan turun ke bawah", "awan tampak turun", "awan bergerak turun", "gumpalan awan turun",
 			"awan turun bergerombol", "awan turun dan membentuk gumpalan", "awan turun dan bergumpal",
 			"awan turun lalu bergumpal",
 		],
@@ -119,6 +119,7 @@ const LIK_LABELS: Record<SignCode, SignVocabulary> = {
 
 // These Whisper substitutions are meaningful only as part of a weather phrase.
 const TRANSCRIPT_WORD_VARIANTS = new Map([
+	["ombak", ["omok"]],
 	["gelombang", ["glombang", "belum bang"]],
 	["awan", ["awal"]],
 	["angin", ["amin"]],
@@ -169,7 +170,7 @@ const BEACH_NAMES = BEACH_REGISTRY.map(({ slug, name }) => {
 });
 
 export function matchReportBeach(text: string): BeachLocation | null {
-	const tokens = words(reportBody(text));
+	const tokens = words(reportBody(text).replace(/\b(di|ke|dari)(pantai)\b/g, "$1 $2"));
 	const matches = new Set<BeachLocation>();
 	const exactSpans: Span[] = [];
 	for (let start = 0; start < tokens.length; start++) {
@@ -204,7 +205,13 @@ export function matchReportBeach(text: string): BeachLocation | null {
 	return matches.size === 1 ? matches.values().next().value ?? null : null;
 }
 
-const SIGN_NOUNS = /\b(awan|awal|gelombang|glombang|ombak|angin|amin|langit|bintang|bulan|suara|bunyi|ekor|hujan|perahu|camar|kecoak?)nya\b/g;
+const SIGN_NOUNS = /\b(awan|awal|gelombang|glombang|ombak|angin|amin|langit|bintang|bulan|suara|bunyi|ekor|hujan|perahu|camar|kecoak?|air|laut|kilat|petir|lumba|paus|lipas|cuaca)nya\b/g;
+const OBSERVATION_SUBJECTS = new Set([
+	"awan", "langit", "kilat", "petir", "ombak", "omok", "gelombang", "glombang", "air", "laut", "pasang",
+	"lumba", "lumbalumba", "burung", "camar", "angin", "hujan", "suara", "bunyi", "bintang", "bulan",
+	"kecoa", "kecoak", "lipas", "paus", "cuaca", "ikan", "cahaya",
+]);
+const VAGUE_OBSERVATION = /\b(?:aneh|berbeda|tidak (?:jelas|biasa|normal)|kurang jelas)\b/;
 
 function transcriptVariants(phrase: string[]): string[][] {
 	return phrase.reduce<string[][]>((variants, word) => variants.flatMap((prefix) =>
@@ -291,10 +298,14 @@ function matchSignClause(tokens: string[]) {
 		other.code !== match.code && other.start <= match.start && other.end >= match.end
 		&& other.end - other.start > match.end - match.start));
 	const unmatched = fuzzy.filter((match) => !exact.some((other) => overlaps(match, other)));
-	const ambiguous = unmatched.filter((match) => unmatched.some((other) => other.code !== match.code && overlaps(match, other)));
-	const candidates = [...specific, ...unmatched.filter((match) => !ambiguous.includes(match))];
+	const ambiguous = [
+		...specific.filter((match) => specific.some((other) =>
+			other.code !== match.code && other.start === match.start && other.end === match.end)),
+		...unmatched.filter((match) => unmatched.some((other) => other.code !== match.code && overlaps(match, other))),
+	];
+	const candidates = [...specific, ...unmatched].filter((match) => !ambiguous.includes(match));
 	const { positive, negated } = positiveMatches(tokens, candidates.sort((left, right) => left.start - right.start));
-	return { positive, negated, ambiguous: ambiguous.some((match) => !insideNegation(tokens, match, negated)) };
+	return { positive, negated, ambiguous: ambiguous.filter((match) => !insideNegation(tokens, match, negated)) };
 }
 
 const CLARIFICATIONS = [
@@ -311,11 +322,11 @@ const CLARIFICATIONS = [
 	[/\b(?:cuaca (?:buruk|ekstrem|aneh|tidak biasa|jelek)|air (?:laut )?naik|pasang (?:tinggi|besar)|angin puting beliung|ikan (?:naik|muncul|loncat))\b/g, "Tanda alam apa lagi yang terlihat, misalnya ombak besar, petir, atau langit mendung?"],
 ] as const;
 
-function findClarification(tokens: string[], matches: SignMatch[], negated: Span[]): string | undefined {
-	const clause = tokens.join(" ");
+function findClarification(tokens: string[], segment: Span, matches: SignMatch[], negated: Span[]): string | undefined {
+	const clause = tokens.slice(segment.start, segment.end).join(" ");
 	for (const [pattern, question] of CLARIFICATIONS) {
 		for (const match of clause.matchAll(pattern)) {
-			const start = clause.slice(0, match.index).split(" ").length - 1;
+			const start = segment.start + clause.slice(0, match.index).split(" ").length - 1;
 			const span = { start, end: start + words(match[0]).length };
 			if (NEGATIONS.has(tokens[span.end] ?? "")) continue;
 			if (!insideNegation(tokens, span, negated) && !matches.some((accepted) => overlaps(accepted, span))) return question;
@@ -323,19 +334,60 @@ function findClarification(tokens: string[], matches: SignMatch[], negated: Span
 	}
 }
 
-export function matchReportObservations(text: string): { codes: SignCode[]; clarification?: string } {
-	const clauses = reportBody(text).replace(/\bawn\b/g, "awan").replace(/\bglp\b/g, "gelap").replace(SIGN_NOUNS, "$1")
+function observationSegments(tokens: string[], matches: Span[]): Span[] {
+	const segments: Span[] = [];
+	let start = 0;
+	for (let end = 0; end < tokens.length; end++) {
+		const covered = matches.some((match) => match.start <= end && end < match.end);
+		if (!covered && (LIST_CONNECTORS.has(tokens[end]!) || tokens[end] === "sama")) {
+			segments.push({ start, end });
+			start = end + 1;
+		}
+	}
+	segments.push({ start, end: tokens.length });
+	return segments;
+}
+
+function unclearObservation(tokens: string[], segment: Span, matched: Span[], negated: Span[]): string | undefined {
+	for (let start = segment.start; start < segment.end; start++) {
+		const previous = tokens[start - 1] ?? "";
+		if (!OBSERVATION_SUBJECTS.has(tokens[start]!) || LOCATION_CUES.has(previous)) continue;
+		const subject = { start, end: start + 1 };
+		if (insideNegation(tokens, subject, negated) || matched.some((span) => overlaps(span, subject))) continue;
+		const nextMatch = matched.find((span) => span.start > start && span.start < segment.end);
+		const phrase = tokens.slice(start, nextMatch?.start ?? segment.end).join(" ")
+			.replace(/\b(?:di|dari|dekat|sekitar) (?:pantai|bantai)\b.*$/, "").trim();
+		if (/^bulan (?:(?:yang )?lalu|ini|depan)\b/.test(phrase)) continue;
+		if (!VAGUE_OBSERVATION.test(phrase) && (matched.some((span) => overlaps(span, segment))
+			|| tokens.slice(segment.start, segment.end).some((word) => NEGATIONS.has(word)))) continue;
+		return `Bisa jelaskan apa yang terlihat pada bagian “${phrase.slice(0, 120)}”?`;
+	}
+}
+
+export function matchReportObservations(text: string, explicitCodes = false) {
+	const clauses = reportBody(text).replace(/\b(di|ke|dari)(pantai|bantai)\b/g, "$1 $2")
+		.replace(/\bawn\b/g, "awan").replace(/\bglp\b/g, "gelap").replace(SIGN_NOUNS, "$1")
 		.split(/[.!?;,\r\n]+|\b(?:tapi|tetapi|namun|melainkan|sedangkan)\b/);
 	const codes = new Set<SignCode>();
-	for (const clause of clauses) {
+	const clarifications: string[] = [];
+	let startsWithSign = false;
+	for (const [index, clause] of clauses.entries()) {
 		const tokens = words(clause);
 		const { positive, negated, ambiguous } = matchSignClause(tokens);
-		const clarification = findClarification(tokens, positive, negated);
-		if (clarification) return { codes: [], clarification };
-		if (ambiguous) return { codes: [], clarification: "Ada tanda alam yang belum jelas. Bisa jelaskan lagi apa yang terlihat?" };
+		if (index === 0) startsWithSign = positive.some(({ start }) => start === 0);
 		for (const { code } of positive) codes.add(code);
+		const spans = [...positive, ...negated, ...ambiguous].sort((left, right) => left.start - right.start);
+		for (const segment of observationSegments(tokens, spans)) {
+			if (explicitCodes && tokens.slice(segment.start, segment.end).some((word, index, part) =>
+				word === "wn" && /^\d+$/.test(part[index + 1] ?? ""))) continue;
+			const targeted = findClarification(tokens, segment, positive, negated);
+			const clarification = targeted ?? (ambiguous.some((span) => overlaps(span, segment))
+				? "Ada tanda alam yang belum jelas. Bisa jelaskan lagi apa yang terlihat?"
+				: unclearObservation(tokens, segment, positive, negated));
+			if (clarification) clarifications.push(clarification);
+		}
 	}
-	return { codes: [...codes] };
+	return { codes: [...codes], clarifications, startsWithSign };
 }
 
 export function getLikLabel(code: string): string {

@@ -23,6 +23,7 @@ import { whatsAppReporterId } from "../lib/reporter";
 import { requireGateway } from "../middleware/gatewayAuth";
 import { assessSignCodes, rankedSignCodes, acceptedModelSigns, provisionalMessage, insufficientEvidenceReceipt } from "../lib/strong-wind-signs";
 import { MAX_NORMALIZED_VOICE_TRANSCRIPT_LENGTH, MAX_VOICE_TRANSCRIPT_LENGTH } from "../lib/whatsapp-commands";
+import { checkWhatsAppReportRateLimit } from "../lib/rate-limit";
 
 const route = new Hono();
 
@@ -94,6 +95,12 @@ route.on(["GET", "POST"], "/report/submit", async (c) => {
 	const lockOwner = crypto.randomUUID();
 	if (lockKey && await redis.set(lockKey, lockOwner, { NX: true, EX: 60 }) !== "OK") return c.json({ ok: false, error: "Report is processing; retry shortly" }, 409);
 	try {
+		if (isWA && reporterId) {
+			const rate = await checkWhatsAppReportRateLimit(reporterId);
+			if (!rate.allowed) {
+				return c.json({ ok: false, error: "Terlalu banyak laporan. Coba lagi sebentar lagi." }, 429);
+			}
+		}
 		const timing = classifyObservation(observedAt, createdAtClient, receivedAtServer, LIVE_OBSERVATION_WINDOW_MS);
 		const savedReport = await persistReport({
 			id: messageId ? `whatsapp:${messageId}` : crypto.randomUUID(),
