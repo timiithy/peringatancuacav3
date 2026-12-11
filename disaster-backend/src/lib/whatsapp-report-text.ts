@@ -128,6 +128,7 @@ const TRANSCRIPT_WORD_VARIANTS = new Map([
 const LOCATION_CUES = new Set(["di", "dari", "ke", "pantai", "bantai", "dekat", "sekitar"]);
 const NEGATIONS = new Set(["tidak", "tak", "bukan", "belum", "tanpa", "tiada", "enggak", "nggak", "gak", "ga"]);
 const NEGATION_FILLERS = new Set(["ada", "lagi", "terlalu", "terasa", "sedang", "pernah", "melihat", "mendengar", "merasakan", "terdengar", "terlihat", "tampak", "terjadi"]);
+const SIGN_NOUN_PREFIXES = new Set(["burung", "ikan", "gumpalan"]);
 const LIST_CONNECTORS = new Set(["dan", "atau", "maupun", "serta"]);
 
 function words(text: string): string[] {
@@ -244,6 +245,8 @@ function phraseDistance(tokens: string[], start: number, phrase: string[]): numb
 
 function isNegated(tokens: string[], start: number): boolean {
 	let previous = start - 1;
+	// A match can start inside a noun phrase like "burung camar" or "ikan paus".
+	if (SIGN_NOUN_PREFIXES.has(tokens[previous] ?? "")) previous--;
 	while (previous >= 0 && NEGATION_FILLERS.has(tokens[previous]!)) previous--;
 	return NEGATIONS.has(tokens[previous] ?? "");
 }

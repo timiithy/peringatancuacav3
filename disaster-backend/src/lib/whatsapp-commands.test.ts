@@ -7,7 +7,7 @@ test("normalizes a spoken command before classifying it and preserves clause bou
 		normalizedText: "halo, lapor? tidak ada ombak besar.\npetir di lampuuk sekarang.",
 	});
 	expect(matchWhatsAppCommand("Peringatan Lampuuk", true)?.command).toBe("peringatan");
-	expect(matchWhatsAppCommand("Peringatan Lampuuk", false)).toBeNull();
+	expect(matchWhatsAppCommand("Peringatan Lampuuk", false)?.command).toBe("peringatan");
 });
 
 test("near commands can clarify grounded input without reading ordinary speech as a report", () => {
@@ -221,6 +221,23 @@ test("negation stops before a contrasting positive observation", () => {
 	expect(parseLaporCommand("!lapor Lampuuk tidak ada ombak besar tapi amin barat ke timur")).toEqual({
 		ok: true, beachLocation: "pantai_lampuuk", likCodes: ["Wn-7"],
 	});
+});
+
+test.each([
+	["ada kilat, tapi tidak ada burung camar terbang cepat dan bersuara keras", ["Wn-3"]],
+	["tidak ada burung camar terbang cepat dan bersuara keras, tapi ada kilat", ["Wn-3"]],
+	["ada kilat, tapi saya tidak melihat ikan paus mengibaskan ekor", ["Wn-3"]],
+	["ada kilat, tapi tidak ada gumpalan awan merendah", ["Wn-3"]],
+	["ada kilat dan burung camar terbang cepat dan bersuara keras", ["Wn-3", "Wn-6"]],
+	["ada kilat dan bintang tak terlihat saat angin timur", ["Wn-3", "Wn-13"]],
+])("preserves the observed signs in text and voice: %s", (description, likCodes) => {
+	for (const voice of [false, true]) {
+		const match = matchWhatsAppCommand(`Lapor di Pantai Depok ${description}`, voice);
+		expect(match?.command).toBe("lapor");
+		expect(parseLaporCommand(match!.body)).toEqual({
+			ok: true, beachLocation: "pantai_depok", likCodes,
+		});
+	}
 });
 
 test("alert lookup accepts the same normalized beach names", () => {
